@@ -196,11 +196,17 @@ func (e *NamePolicyEngine) validateCommonName(commonName string) error {
 		// Check the Common Name using its dedicated matcher if constraints have been
 		// configured. If no error is returned from matching, the Common Name was
 		// explicitly allowed and nil is returned immediately.
-		if err := checkNameConstraints(CNNameType, commonName, commonName,
+		err := checkNameConstraints(CNNameType, commonName, commonName,
 			func(parsedName, constraint any) (bool, error) {
 				return matchCommonNameConstraint(parsedName.(string), constraint.(string))
-			}, e.permittedCommonNames, e.excludedCommonNames); err == nil {
-			return nil
+			}, e.permittedCommonNames, e.excludedCommonNames)
+		if err == nil {
+			return nil // explicitly allowed
+		}
+
+		var pe *NamePolicyError
+		if errors.As(err, &pe) && pe.Reason == NotAllowed { // explicitly disallowed
+			return pe
 		}
 	}
 

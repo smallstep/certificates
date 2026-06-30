@@ -1191,9 +1191,28 @@ func TestNamePolicyEngine_X509_AllAllowed(t *testing.T) {
 			},
 			want: false,
 			wantErr: &NamePolicyError{
-				Reason:   CannotParseDomain, // CN cannot be parsed as DNS in this case
+				Reason:   NotAllowed,
 				NameType: CNNameType,
 				Name:     "this name is not allowed",
+			},
+		},
+		{
+			name: "fail/subject-excluded-with-dns-wildcard-allowed",
+			options: []NamePolicyOption{
+				WithSubjectCommonNameVerification(),
+				WithExcludedCommonNames("sub.example.com"),
+				WithPermittedDNSDomains("*.example.com"),
+			},
+			cert: &x509.Certificate{
+				Subject: pkix.Name{
+					CommonName: "sub.example.com",
+				},
+				DNSNames: []string{"test.example.com"},
+			},
+			wantErr: &NamePolicyError{
+				Reason:   NotAllowed,
+				NameType: CNNameType,
+				Name:     "sub.example.com",
 			},
 		},
 		{
