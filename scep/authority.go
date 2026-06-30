@@ -186,21 +186,33 @@ func (a *Authority) GetCACertificates(ctx context.Context) (certs []*x509.Certif
 	return certs, nil
 }
 
+type pkcs7ProcessingError struct {
+	cause error
+}
+
+func (e *pkcs7ProcessingError) Error() string {
+	return "failed processing pkcs7 message"
+}
+
+func (e *pkcs7ProcessingError) Unwrap() error {
+	return e.cause
+}
+
 // DecryptPKIEnvelope decrypts an enveloped message
 func (a *Authority) DecryptPKIEnvelope(ctx context.Context, msg *PKIMessage) error {
-	p7c, err := pkcs7.Parse(msg.P7.Content)
-	if err != nil {
-		return fmt.Errorf("error parsing pkcs7 content: %w", err)
-	}
-
 	cert, decrypter, err := a.selectDecrypter(ctx)
 	if err != nil {
 		return fmt.Errorf("failed selecting decrypter: %w", err)
 	}
 
+	p7c, err := pkcs7.Parse(msg.P7.Content)
+	if err != nil {
+		return fmt.Errorf("error parsing pkcs7 content: %w", err)
+	}
+
 	envelope, err := p7c.Decrypt(cert, decrypter)
 	if err != nil {
-		return fmt.Errorf("error decrypting encrypted pkcs7 content: %w", err)
+		return &pkcs7ProcessingError{cause: fmt.Errorf("error decrypting encrypted pkcs7 content: %w", err)}
 	}
 
 	msg.pkiEnvelope = envelope
@@ -216,10 +228,10 @@ func (a *Authority) DecryptPKIEnvelope(ctx context.Context, msg *PKIMessage) err
 	case smallscep.PKCSReq, smallscep.RenewalReq:
 		csr, err := x509.ParseCertificateRequest(msg.pkiEnvelope)
 		if err != nil {
-			return fmt.Errorf("parse CSR from pkiEnvelope: %w", err)
+			return &pkcs7ProcessingError{cause: fmt.Errorf("parse CSR from pkiEnvelope: %w", err)}
 		}
 		if err := csr.CheckSignature(); err != nil {
-			return fmt.Errorf("invalid CSR signature; %w", err)
+			return fmt.Errorf("invalid CSR signature: %w", err)
 		}
 		// extract the challenge password
 		cp, err := smallscepx509util.ParseChallengePassword(msg.pkiEnvelope)
@@ -247,14 +259,6 @@ func (a *Authority) SignCSR(ctx context.Context, csr *x509.CertificateRequest, m
 	// the implementation after the one in the ACME authority. Requires storage, etc.
 
 	p := provisionerFromContext(ctx)
-
-	// check if CSRReqMessage has already been decrypted
-	if msg.CSRReqMessage.CSR == nil {
-		if err := a.DecryptPKIEnvelope(ctx, msg); err != nil {
-			return nil, err
-		}
-		csr = msg.CSRReqMessage.CSR
-	}
 
 	// Template data
 	sans := []string{}
