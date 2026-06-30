@@ -233,7 +233,7 @@ func (o *OIDC) ValidatePayload(p openIDPayload) error {
 	// Validate email related properties
 	if p.Email != "" {
 		// Require email verified if present
-		if p.EmailVerified != nil && *p.EmailVerified == false {
+		if p.EmailVerified != nil && !*p.EmailVerified {
 			return errs.Unauthorized("validatePayload: failed to validate oidc token payload: email is not verified")
 		}
 
