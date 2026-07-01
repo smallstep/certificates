@@ -336,11 +336,8 @@ func TestAuthority_SignCSR(t *testing.T) {
 	}
 }
 
-func TestAuthorityDecryptsPKIEnvelope(t *testing.T) {
-	ca, err := minica.New(minica.WithGetSignerFunc(func() (crypto.Signer, error) {
-		return rsa.GenerateKey(rand.Reader, 2048)
-	}))
-	require.NoError(t, err)
+func newTestAuthority(t *testing.T, ca *minica.CA) *Authority {
+	t.Helper()
 
 	sa := &signAuthority{ca: ca}
 	authority, err := New(sa, Options{
@@ -354,6 +351,16 @@ func TestAuthorityDecryptsPKIEnvelope(t *testing.T) {
 	})
 	require.NoError(t, err)
 
+	return authority
+}
+
+func TestAuthorityDecryptsPKIEnvelope(t *testing.T) {
+	ca, err := minica.New(minica.WithGetSignerFunc(func() (crypto.Signer, error) {
+		return rsa.GenerateKey(rand.Reader, 2048)
+	}))
+	require.NoError(t, err)
+
+	authority := newTestAuthority(t, ca)
 	prov, err := authority.LoadProvisionerByName("scep")
 	require.NoError(t, err)
 
@@ -607,4 +614,36 @@ type certificateRequest struct {
 	TBSCSR             tbsCertificateRequest
 	SignatureAlgorithm pkix.AlgorithmIdentifier
 	SignatureValue     asn1.BitString
+}
+
+func TestDecrypt(t *testing.T) {
+	ca, err := minica.New(minica.WithGetSignerFunc(func() (crypto.Signer, error) {
+		return rsa.GenerateKey(rand.Reader, 2048)
+	}))
+	require.NoError(t, err)
+
+	authority := newTestAuthority(t, ca)
+	prov, err := authority.LoadProvisionerByName("scep")
+	require.NoError(t, err)
+
+	scepProv := prov.(*provisioner.SCEP)
+	cert, decrypter := scepProv.GetDecrypter()
+
+	t.Run("ok", func(t *testing.T) {
+		encrypted, err := pkcs7.Encrypt([]byte("content"), []*x509.Certificate{cert})
+		require.NoError(t, err)
+
+		p7, err := pkcs7.Parse(encrypted)
+		require.NoError(t, err)
+
+		data, err := decrypt(p7, cert, decrypter)
+		assert.NoError(t, err)
+		assert.Equal(t, []byte("content"), data)
+	})
+
+	t.Run("recover-panic", func(t *testing.T) {
+		data, err := decrypt(nil, cert, decrypter)
+		assert.EqualError(t, err, "decryption error")
+		assert.Empty(t, data)
+	})
 }

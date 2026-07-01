@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -209,12 +210,12 @@ func (a *Authority) DecryptPKIEnvelope(ctx context.Context, msg *PKIMessage) err
 		return fmt.Errorf("error parsing pkcs7 content: %w", err)
 	}
 
-	envelope, err := p7c.Decrypt(cert, decrypter)
+	data, err := decrypt(p7c, cert, decrypter)
 	if err != nil {
 		return &pkcs7ProcessingError{cause: fmt.Errorf("error decrypting encrypted pkcs7 content: %w", err)}
 	}
 
-	msg.pkiEnvelope = envelope
+	msg.pkiEnvelope = data
 
 	switch msg.MessageType {
 	case smallscep.PKCSReq, smallscep.RenewalReq:
@@ -239,6 +240,23 @@ func (a *Authority) DecryptPKIEnvelope(ctx context.Context, msg *PKIMessage) err
 	default:
 		return fmt.Errorf("invalid message type: %s", msg.MessageType)
 	}
+}
+
+var errDecryption = errors.New("decryption error")
+
+func decrypt(p7 *pkcs7.PKCS7, cert *x509.Certificate, decrypter crypto.Decrypter) (data []byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = errDecryption
+		}
+	}()
+
+	data, err = p7.Decrypt(cert, decrypter)
+	if err != nil {
+		return nil, err
+	}
+
+	return data, nil
 }
 
 // SignCSR creates an x509.Certificate based on a CSR template and Cert Authority credentials
