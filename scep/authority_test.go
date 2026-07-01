@@ -381,7 +381,7 @@ func TestAuthorityDecryptsPKIEnvelope(t *testing.T) {
 	t.Run("fail-decrypting-pkcs7", func(t *testing.T) {
 		msg := createPKIMessage(t, signer, csr, ca.Root, nil) // invalid recipient; can't decrypt against this cert
 		err := authority.DecryptPKIEnvelope(ctx, msg)
-		assert.ErrorContains(t, err, "failed processing pkcs7 message")
+		assert.EqualError(t, err, "failed processing pkcs7 message")
 	})
 
 	t.Run("fail-parsing-csr", func(t *testing.T) {
@@ -390,7 +390,7 @@ func TestAuthorityDecryptsPKIEnvelope(t *testing.T) {
 		})
 
 		err = authority.DecryptPKIEnvelope(ctx, msg)
-		assert.ErrorContains(t, err, "failed processing pkcs7 message")
+		assert.EqualError(t, err, "failed processing pkcs7 message")
 	})
 
 	t.Run("fail-invalid-signature-csr", func(t *testing.T) {
@@ -399,7 +399,7 @@ func TestAuthorityDecryptsPKIEnvelope(t *testing.T) {
 		})
 
 		err = authority.DecryptPKIEnvelope(ctx, msg)
-		assert.ErrorContains(t, err, "invalid CSR signature: crypto/rsa: verification error")
+		assert.EqualError(t, err, "invalid CSR signature: crypto/rsa: verification error")
 	})
 
 	t.Run("fail-parse-challenge", func(t *testing.T) {
@@ -418,6 +418,14 @@ func TestAuthorityDecryptsPKIEnvelope(t *testing.T) {
 
 		err = authority.DecryptPKIEnvelope(ctx, msg)
 		assert.ErrorContains(t, err, "parse challenge password in pkiEnvelope: asn1:")
+	})
+
+	t.Run("fail-invalid-message-type", func(t *testing.T) {
+		msg := createPKIMessage(t, signer, csr, ca.Intermediate, nil)
+		msg.MessageType = scep.CertRep
+
+		err = authority.DecryptPKIEnvelope(ctx, msg)
+		assert.EqualError(t, err, "invalid message type: CertRep (3)")
 	})
 }
 

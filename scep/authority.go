@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto"
 	"crypto/x509"
-	"errors"
 	"fmt"
 	"sync"
 
@@ -218,13 +217,6 @@ func (a *Authority) DecryptPKIEnvelope(ctx context.Context, msg *PKIMessage) err
 	msg.pkiEnvelope = envelope
 
 	switch msg.MessageType {
-	case smallscep.CertRep:
-		certs, err := smallscep.CACerts(msg.pkiEnvelope)
-		if err != nil {
-			return fmt.Errorf("error extracting CA certs from pkcs7 degenerate data: %w", err)
-		}
-		msg.CertRepMessage.Certificate = certs[0]
-		return nil
 	case smallscep.PKCSReq, smallscep.RenewalReq:
 		csr, err := x509.ParseCertificateRequest(msg.pkiEnvelope)
 		if err != nil {
@@ -245,8 +237,7 @@ func (a *Authority) DecryptPKIEnvelope(ctx context.Context, msg *PKIMessage) err
 		}
 		return nil
 	default:
-		// this is for e.g. GetCRL, GetCert and CertPoll
-		return errors.New("not implemented")
+		return fmt.Errorf("invalid message type: %s", msg.MessageType)
 	}
 }
 
