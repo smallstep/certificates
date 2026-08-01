@@ -63,7 +63,7 @@ func generateKeyID(t *testing.T, pub crypto.PublicKey) []byte {
 	return hash[:]
 }
 
-func mustAttestTPM(t *testing.T, keyAuthorization string, permanentIdentifiers []string) ([]byte, crypto.Signer, *x509.Certificate) {
+func mustAttestTPM(t *testing.T, keyAuthorization string, permanentIdentifiers []string) ([]byte, crypto.Signer, *x509.Certificate, []*tpm.EK) {
 	t.Helper()
 	aca, err := minica.New(
 		minica.WithName("TPM Testing"),
@@ -142,13 +142,13 @@ func mustAttestTPM(t *testing.T, keyAuthorization string, permanentIdentifiers [
 	params, err := key.CertificationParameters(context.Background())
 	require.NoError(t, err)
 	attObj, err := cbor.Marshal(struct {
-		Format       string                 `json:"fmt"`
-		AttStatement map[string]interface{} `json:"attStmt,omitempty"`
+		Format       string         `json:"fmt"`
+		AttStatement map[string]any `json:"attStmt,omitempty"`
 	}{
 		Format: "tpm",
-		AttStatement: map[string]interface{}{
+		AttStatement: map[string]any{
 			"ver":      "2.0",
-			"x5c":      []interface{}{akCert.Raw, aca.Intermediate.Raw},
+			"x5c":      []any{akCert.Raw, aca.Intermediate.Raw},
 			"alg":      int64(-257), // RS256
 			"sig":      params.CreateSignature,
 			"certInfo": params.CreateAttestation,
@@ -165,7 +165,7 @@ func mustAttestTPM(t *testing.T, keyAuthorization string, permanentIdentifiers [
 	})
 	require.NoError(t, err)
 
-	return payload, signer, aca.Root
+	return payload, signer, aca.Root, eks
 }
 
 func Test_deviceAttest01ValidateWithTPMSimulator(t *testing.T) {
@@ -183,7 +183,7 @@ func Test_deviceAttest01ValidateWithTPMSimulator(t *testing.T) {
 	tests := map[string]func(t *testing.T) test{
 		"ok/doTPMAttestationFormat-storeError": func(t *testing.T) test {
 			jwk, keyAuth := mustAccountAndKeyAuthorization(t, "token")
-			payload, _, root := mustAttestTPM(t, keyAuth, nil) // TODO: value(s) for AK cert?
+			payload, _, root, _ := mustAttestTPM(t, keyAuth, nil)
 			caRoot := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: root.Raw})
 			ctx := NewProvisionerContext(context.Background(), mustAttestationProvisioner(t, caRoot))
 
@@ -198,8 +198,8 @@ func Test_deviceAttest01ValidateWithTPMSimulator(t *testing.T) {
 			require.NoError(t, err)
 			att.AttStatement["ver"] = "bogus"
 			attObj, err = cbor.Marshal(struct {
-				Format       string                 `json:"fmt"`
-				AttStatement map[string]interface{} `json:"attStmt,omitempty"`
+				Format       string         `json:"fmt"`
+				AttStatement map[string]any `json:"attStmt,omitempty"`
 			}{
 				Format:       "tpm",
 				AttStatement: att.AttStatement,
@@ -253,7 +253,7 @@ func Test_deviceAttest01ValidateWithTPMSimulator(t *testing.T) {
 		},
 		"ok with invalid PermanentIdentifier SAN": func(t *testing.T) test {
 			jwk, keyAuth := mustAccountAndKeyAuthorization(t, "token")
-			payload, _, root := mustAttestTPM(t, keyAuth, []string{"device.id.12345678"}) // TODO: value(s) for AK cert?
+			payload, _, root, _ := mustAttestTPM(t, keyAuth, []string{"device.id.12345678"})
 			caRoot := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: root.Raw})
 			ctx := NewProvisionerContext(context.Background(), mustAttestationProvisioner(t, caRoot))
 			return test{
@@ -303,7 +303,7 @@ func Test_deviceAttest01ValidateWithTPMSimulator(t *testing.T) {
 		},
 		"invalid without PermanentIdentifier SAN": func(t *testing.T) test {
 			jwk, keyAuth := mustAccountAndKeyAuthorization(t, "token")
-			payload, signer, root := mustAttestTPM(t, keyAuth, nil)
+			payload, signer, root, eks := mustAttestTPM(t, keyAuth, nil)
 			caRoot := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: root.Raw})
 			ctx := NewProvisionerContext(context.Background(), mustAttestationProvisioner(t, caRoot))
 			return test{
@@ -338,7 +338,17 @@ func Test_deviceAttest01ValidateWithTPMSimulator(t *testing.T) {
 							assert.Equal(t, ChallengeType("device-attest-01"), updch.Type)
 							assert.Equal(t, "device.id.12345678", updch.Value)
 
-							err := NewDetailedError(ErrorBadAttestationStatementType, `no attested permanent identifiers available`)
+							ek := eks[0]
+							keyID := generateKeyID(t, ek.Public())
+							ekURIs := []string{fmt.Sprintf("urn:ek:sha256:%s", base64.StdEncoding.EncodeToString(keyID))}
+
+							subproblem := NewSubproblemWithIdentifier(
+								ErrorRejectedIdentifierType,
+								Identifier{Type: "permanent-identifier", Value: "device.id.12345678"},
+								`challenge identifier "device.id.12345678" doesn't match any of the attested hardware identifiers %q`, ekURIs,
+							)
+
+							err := NewDetailedError(ErrorBadAttestationStatementType, `permanent identifier does not match`).AddSubproblems(subproblem)
 
 							assert.EqualError(t, updch.Error.Err, err.Err.Error())
 							assert.Equal(t, err.Type, updch.Error.Type)
@@ -355,7 +365,7 @@ func Test_deviceAttest01ValidateWithTPMSimulator(t *testing.T) {
 		},
 		"ok with PermanentIdentifier SAN": func(t *testing.T) test {
 			jwk, keyAuth := mustAccountAndKeyAuthorization(t, "token")
-			payload, signer, root := mustAttestTPM(t, keyAuth, []string{"device.id.12345678"}) // TODO: value(s) for AK cert?
+			payload, signer, root, _ := mustAttestTPM(t, keyAuth, []string{"device.id.12345678"})
 			caRoot := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: root.Raw})
 			ctx := NewProvisionerContext(context.Background(), mustAttestationProvisioner(t, caRoot))
 			return test{
@@ -530,67 +540,68 @@ func Test_doTPMAttestationFormat(t *testing.T) {
 		att  *attestationObject
 	}
 	tests := []struct {
-		name   string
-		args   args
-		want   *tpmAttestationData
-		expErr *Error
+		name                    string
+		args                    args
+		want                    *tpmAttestationData
+		expErr                  *Error
+		expPermanentIdentifiers []string
 	}{
 		{"ok", args{ctx, mustAttestationProvisioner(t, acaRoot), &Challenge{Token: "token"}, jwk, &attestationObject{
 			Format: "tpm",
-			AttStatement: map[string]interface{}{
+			AttStatement: map[string]any{
 				"ver":      "2.0",
-				"x5c":      []interface{}{akCert.Raw, aca.Intermediate.Raw},
+				"x5c":      []any{akCert.Raw, aca.Intermediate.Raw},
 				"alg":      int64(-257), // RS256
 				"sig":      params.CreateSignature,
 				"certInfo": params.CreateAttestation,
 				"pubArea":  params.Public,
 			},
-		}}, nil, nil},
+		}}, nil, nil, []string{uris[0].String()}},
 		{"fail ver not present", args{ctx, mustAttestationProvisioner(t, acaRoot), &Challenge{Token: "token"}, jwk, &attestationObject{
 			Format: "tpm",
-			AttStatement: map[string]interface{}{
-				"x5c":      []interface{}{akCert.Raw, aca.Intermediate.Raw},
+			AttStatement: map[string]any{
+				"x5c":      []any{akCert.Raw, aca.Intermediate.Raw},
 				"alg":      int64(-257), // RS256
 				"sig":      params.CreateSignature,
 				"certInfo": params.CreateAttestation,
 				"pubArea":  params.Public,
 			},
-		}}, nil, newBadAttestationStatementError("ver not present")},
+		}}, nil, newBadAttestationStatementError("ver not present"), nil},
 		{"fail ver type", args{ctx, mustAttestationProvisioner(t, acaRoot), &Challenge{Token: "token"}, jwk, &attestationObject{
 			Format: "tpm",
-			AttStatement: map[string]interface{}{
-				"ver":      []interface{}{},
-				"x5c":      []interface{}{akCert.Raw, aca.Intermediate.Raw},
+			AttStatement: map[string]any{
+				"ver":      []any{},
+				"x5c":      []any{akCert.Raw, aca.Intermediate.Raw},
 				"alg":      int64(-257), // RS256
 				"sig":      params.CreateSignature,
 				"certInfo": params.CreateAttestation,
 				"pubArea":  params.Public,
 			},
-		}}, nil, newBadAttestationStatementError("ver not present")},
+		}}, nil, newBadAttestationStatementError("ver not present"), nil},
 		{"fail bogus ver", args{ctx, mustAttestationProvisioner(t, acaRoot), &Challenge{Token: "token"}, jwk, &attestationObject{
 			Format: "tpm",
-			AttStatement: map[string]interface{}{
+			AttStatement: map[string]any{
 				"ver":      "bogus",
-				"x5c":      []interface{}{akCert.Raw, aca.Intermediate.Raw},
+				"x5c":      []any{akCert.Raw, aca.Intermediate.Raw},
 				"alg":      int64(-257), // RS256
 				"sig":      params.CreateSignature,
 				"certInfo": params.CreateAttestation,
 				"pubArea":  params.Public,
 			},
-		}}, nil, newBadAttestationStatementError(`version "bogus" is not supported`)},
+		}}, nil, newBadAttestationStatementError(`version "bogus" is not supported`), nil},
 		{"fail x5c not present", args{ctx, mustAttestationProvisioner(t, acaRoot), &Challenge{Token: "token"}, jwk, &attestationObject{
 			Format: "tpm",
-			AttStatement: map[string]interface{}{
+			AttStatement: map[string]any{
 				"ver":      "2.0",
 				"alg":      int64(-257), // RS256
 				"sig":      params.CreateSignature,
 				"certInfo": params.CreateAttestation,
 				"pubArea":  params.Public,
 			},
-		}}, nil, newBadAttestationStatementError("x5c not present")},
+		}}, nil, newBadAttestationStatementError("x5c not present"), nil},
 		{"fail x5c type", args{ctx, mustAttestationProvisioner(t, acaRoot), &Challenge{Token: "token"}, jwk, &attestationObject{
 			Format: "tpm",
-			AttStatement: map[string]interface{}{
+			AttStatement: map[string]any{
 				"ver":      "2.0",
 				"x5c":      [][]byte{akCert.Raw, aca.Intermediate.Raw},
 				"alg":      int64(-257), // RS256
@@ -598,245 +609,245 @@ func Test_doTPMAttestationFormat(t *testing.T) {
 				"certInfo": params.CreateAttestation,
 				"pubArea":  params.Public,
 			},
-		}}, nil, newBadAttestationStatementError("x5c not present")},
+		}}, nil, newBadAttestationStatementError("x5c not present"), nil},
 		{"fail x5c empty", args{ctx, mustAttestationProvisioner(t, acaRoot), &Challenge{Token: "token"}, jwk, &attestationObject{
 			Format: "tpm",
-			AttStatement: map[string]interface{}{
+			AttStatement: map[string]any{
 				"ver":      "2.0",
-				"x5c":      []interface{}{},
+				"x5c":      []any{},
 				"alg":      int64(-257), // RS256
 				"sig":      params.CreateSignature,
 				"certInfo": params.CreateAttestation,
 				"pubArea":  params.Public,
 			},
-		}}, nil, newBadAttestationStatementError("x5c is empty")},
+		}}, nil, newBadAttestationStatementError("x5c is empty"), nil},
 		{"fail leaf type", args{ctx, mustAttestationProvisioner(t, acaRoot), &Challenge{Token: "token"}, jwk, &attestationObject{
 			Format: "step",
-			AttStatement: map[string]interface{}{
+			AttStatement: map[string]any{
 				"ver":      "2.0",
-				"x5c":      []interface{}{"leaf", aca.Intermediate.Raw},
+				"x5c":      []any{"leaf", aca.Intermediate.Raw},
 				"alg":      int64(-257), // RS256
 				"sig":      params.CreateSignature,
 				"certInfo": params.CreateAttestation,
 				"pubArea":  params.Public,
 			},
-		}}, nil, newBadAttestationStatementError("x5c is malformed")},
+		}}, nil, newBadAttestationStatementError("x5c is malformed"), nil},
 		{"fail leaf parse", args{ctx, mustAttestationProvisioner(t, acaRoot), &Challenge{Token: "token"}, jwk, &attestationObject{
 			Format: "step",
-			AttStatement: map[string]interface{}{
+			AttStatement: map[string]any{
 				"ver":      "2.0",
-				"x5c":      []interface{}{akCert.Raw[:100], aca.Intermediate.Raw},
+				"x5c":      []any{akCert.Raw[:100], aca.Intermediate.Raw},
 				"alg":      int64(-257), // RS256
 				"sig":      params.CreateSignature,
 				"certInfo": params.CreateAttestation,
 				"pubArea":  params.Public,
 			},
-		}}, nil, newBadAttestationStatementError("x5c is malformed: x509: malformed certificate")},
+		}}, nil, newBadAttestationStatementError("x5c is malformed: x509: malformed certificate"), nil},
 		{"fail intermediate type", args{ctx, mustAttestationProvisioner(t, acaRoot), &Challenge{Token: "token"}, jwk, &attestationObject{
 			Format: "step",
-			AttStatement: map[string]interface{}{
+			AttStatement: map[string]any{
 				"ver":      "2.0",
-				"x5c":      []interface{}{akCert.Raw, "intermediate"},
+				"x5c":      []any{akCert.Raw, "intermediate"},
 				"alg":      int64(-257), // RS256
 				"sig":      params.CreateSignature,
 				"certInfo": params.CreateAttestation,
 				"pubArea":  params.Public,
 			},
-		}}, nil, newBadAttestationStatementError("x5c is malformed")},
+		}}, nil, newBadAttestationStatementError("x5c is malformed"), nil},
 		{"fail intermediate parse", args{ctx, mustAttestationProvisioner(t, acaRoot), &Challenge{Token: "token"}, jwk, &attestationObject{
 			Format: "step",
-			AttStatement: map[string]interface{}{
+			AttStatement: map[string]any{
 				"ver":      "2.0",
-				"x5c":      []interface{}{akCert.Raw, aca.Intermediate.Raw[:100]},
+				"x5c":      []any{akCert.Raw, aca.Intermediate.Raw[:100]},
 				"alg":      int64(-257), // RS256
 				"sig":      params.CreateSignature,
 				"certInfo": params.CreateAttestation,
 				"pubArea":  params.Public,
 			},
-		}}, nil, newBadAttestationStatementError("x5c is malformed: x509: malformed certificate")},
+		}}, nil, newBadAttestationStatementError("x5c is malformed: x509: malformed certificate"), nil},
 		{"fail roots", args{ctx, mustAttestationProvisioner(t, nil), &Challenge{Token: "token"}, jwk, &attestationObject{
 			Format: "tpm",
-			AttStatement: map[string]interface{}{
+			AttStatement: map[string]any{
 				"ver":      "2.0",
-				"x5c":      []interface{}{akCert.Raw, aca.Intermediate.Raw},
+				"x5c":      []any{akCert.Raw, aca.Intermediate.Raw},
 				"alg":      int64(-257), // RS256
 				"sig":      params.CreateSignature,
 				"certInfo": params.CreateAttestation,
 				"pubArea":  params.Public,
 			},
-		}}, nil, newInternalServerError("no root CA bundle available to verify the attestation certificate")},
+		}}, nil, newInternalServerError("no root CA bundle available to verify the attestation certificate"), nil},
 		{"fail verify", args{ctx, mustAttestationProvisioner(t, acaRoot), &Challenge{Token: "token"}, jwk, &attestationObject{
 			Format: "step",
-			AttStatement: map[string]interface{}{
+			AttStatement: map[string]any{
 				"ver":      "2.0",
-				"x5c":      []interface{}{akCert.Raw},
+				"x5c":      []any{akCert.Raw},
 				"alg":      int64(-257), // RS256
 				"sig":      params.CreateSignature,
 				"certInfo": params.CreateAttestation,
 				"pubArea":  params.Public,
 			},
-		}}, nil, newBadAttestationStatementError("x5c is not valid: x509: certificate signed by unknown authority")},
+		}}, nil, newBadAttestationStatementError("x5c is not valid: x509: certificate signed by unknown authority"), nil},
 		{"fail validateAKCertificate", args{ctx, mustAttestationProvisioner(t, acaRoot), &Challenge{Token: "token"}, jwk, &attestationObject{
 			Format: "tpm",
-			AttStatement: map[string]interface{}{
+			AttStatement: map[string]any{
 				"ver":      "2.0",
-				"x5c":      []interface{}{invalidAKCert.Raw, aca.Intermediate.Raw},
+				"x5c":      []any{invalidAKCert.Raw, aca.Intermediate.Raw},
 				"alg":      int64(-257), // RS256
 				"sig":      params.CreateSignature,
 				"certInfo": params.CreateAttestation,
 				"pubArea":  params.Public,
 			},
-		}}, nil, newBadAttestationStatementError("AK certificate is not valid: missing TPM manufacturer")},
+		}}, nil, newBadAttestationStatementError("AK certificate is not valid: missing TPM manufacturer"), nil},
 		{"fail pubArea not present", args{ctx, mustAttestationProvisioner(t, acaRoot), &Challenge{Token: "token"}, jwk, &attestationObject{
 			Format: "tpm",
-			AttStatement: map[string]interface{}{
+			AttStatement: map[string]any{
 				"ver":      "2.0",
-				"x5c":      []interface{}{akCert.Raw, aca.Intermediate.Raw},
+				"x5c":      []any{akCert.Raw, aca.Intermediate.Raw},
 				"alg":      int64(-257), // RS256
 				"sig":      params.CreateSignature,
 				"certInfo": params.CreateAttestation,
 			},
-		}}, nil, newBadAttestationStatementError("invalid pubArea in attestation statement")},
+		}}, nil, newBadAttestationStatementError("invalid pubArea in attestation statement"), nil},
 		{"fail pubArea type", args{ctx, mustAttestationProvisioner(t, acaRoot), &Challenge{Token: "token"}, jwk, &attestationObject{
 			Format: "tpm",
-			AttStatement: map[string]interface{}{
+			AttStatement: map[string]any{
 				"ver":      "2.0",
-				"x5c":      []interface{}{akCert.Raw, aca.Intermediate.Raw},
+				"x5c":      []any{akCert.Raw, aca.Intermediate.Raw},
 				"alg":      int64(-257), // RS256
 				"sig":      params.CreateSignature,
 				"certInfo": params.CreateAttestation,
-				"pubArea":  []interface{}{},
+				"pubArea":  []any{},
 			},
-		}}, nil, newBadAttestationStatementError("invalid pubArea in attestation statement")},
+		}}, nil, newBadAttestationStatementError("invalid pubArea in attestation statement"), nil},
 		{"fail pubArea empty", args{ctx, mustAttestationProvisioner(t, acaRoot), &Challenge{Token: "token"}, jwk, &attestationObject{
 			Format: "tpm",
-			AttStatement: map[string]interface{}{
+			AttStatement: map[string]any{
 				"ver":      "2.0",
-				"x5c":      []interface{}{akCert.Raw, aca.Intermediate.Raw},
+				"x5c":      []any{akCert.Raw, aca.Intermediate.Raw},
 				"alg":      int64(-257), // RS256
 				"sig":      params.CreateSignature,
 				"certInfo": params.CreateAttestation,
 				"pubArea":  []byte{},
 			},
-		}}, nil, newBadAttestationStatementError("pubArea is empty")},
+		}}, nil, newBadAttestationStatementError("pubArea is empty"), nil},
 		{"fail sig not present", args{ctx, mustAttestationProvisioner(t, acaRoot), &Challenge{Token: "token"}, jwk, &attestationObject{
 			Format: "tpm",
-			AttStatement: map[string]interface{}{
+			AttStatement: map[string]any{
 				"ver":      "2.0",
-				"x5c":      []interface{}{akCert.Raw, aca.Intermediate.Raw},
+				"x5c":      []any{akCert.Raw, aca.Intermediate.Raw},
 				"alg":      int64(-257), // RS256
 				"certInfo": params.CreateAttestation,
 				"pubArea":  params.Public,
 			},
-		}}, nil, newBadAttestationStatementError("invalid sig in attestation statement")},
+		}}, nil, newBadAttestationStatementError("invalid sig in attestation statement"), nil},
 		{"fail sig type", args{ctx, mustAttestationProvisioner(t, acaRoot), &Challenge{Token: "token"}, jwk, &attestationObject{
 			Format: "tpm",
-			AttStatement: map[string]interface{}{
+			AttStatement: map[string]any{
 				"ver":      "2.0",
-				"x5c":      []interface{}{akCert.Raw, aca.Intermediate.Raw},
+				"x5c":      []any{akCert.Raw, aca.Intermediate.Raw},
 				"alg":      int64(-257), // RS256
-				"sig":      []interface{}{},
+				"sig":      []any{},
 				"certInfo": params.CreateAttestation,
 				"pubArea":  params.Public,
 			},
-		}}, nil, newBadAttestationStatementError("invalid sig in attestation statement")},
+		}}, nil, newBadAttestationStatementError("invalid sig in attestation statement"), nil},
 		{"fail sig empty", args{ctx, mustAttestationProvisioner(t, acaRoot), &Challenge{Token: "token"}, jwk, &attestationObject{
 			Format: "tpm",
-			AttStatement: map[string]interface{}{
+			AttStatement: map[string]any{
 				"ver":      "2.0",
-				"x5c":      []interface{}{akCert.Raw, aca.Intermediate.Raw},
+				"x5c":      []any{akCert.Raw, aca.Intermediate.Raw},
 				"alg":      int64(-257), // RS256
 				"sig":      []byte{},
 				"certInfo": params.CreateAttestation,
 				"pubArea":  params.Public,
 			},
-		}}, nil, newBadAttestationStatementError("sig is empty")},
+		}}, nil, newBadAttestationStatementError("sig is empty"), nil},
 		{"fail certInfo not present", args{ctx, mustAttestationProvisioner(t, acaRoot), &Challenge{Token: "token"}, jwk, &attestationObject{
 			Format: "tpm",
-			AttStatement: map[string]interface{}{
+			AttStatement: map[string]any{
 				"ver":     "2.0",
-				"x5c":     []interface{}{akCert.Raw, aca.Intermediate.Raw},
+				"x5c":     []any{akCert.Raw, aca.Intermediate.Raw},
 				"alg":     int64(-257), // RS256
 				"sig":     params.CreateSignature,
 				"pubArea": params.Public,
 			},
-		}}, nil, newBadAttestationStatementError("invalid certInfo in attestation statement")},
+		}}, nil, newBadAttestationStatementError("invalid certInfo in attestation statement"), nil},
 		{"fail certInfo type", args{ctx, mustAttestationProvisioner(t, acaRoot), &Challenge{Token: "token"}, jwk, &attestationObject{
 			Format: "tpm",
-			AttStatement: map[string]interface{}{
+			AttStatement: map[string]any{
 				"ver":      "2.0",
-				"x5c":      []interface{}{akCert.Raw, aca.Intermediate.Raw},
+				"x5c":      []any{akCert.Raw, aca.Intermediate.Raw},
 				"alg":      int64(-257), // RS256
 				"sig":      params.CreateSignature,
-				"certInfo": []interface{}{},
+				"certInfo": []any{},
 				"pubArea":  params.Public,
 			},
-		}}, nil, newBadAttestationStatementError("invalid certInfo in attestation statement")},
+		}}, nil, newBadAttestationStatementError("invalid certInfo in attestation statement"), nil},
 		{"fail certInfo empty", args{ctx, mustAttestationProvisioner(t, acaRoot), &Challenge{Token: "token"}, jwk, &attestationObject{
 			Format: "tpm",
-			AttStatement: map[string]interface{}{
+			AttStatement: map[string]any{
 				"ver":      "2.0",
-				"x5c":      []interface{}{akCert.Raw, aca.Intermediate.Raw},
+				"x5c":      []any{akCert.Raw, aca.Intermediate.Raw},
 				"alg":      int64(-257), // RS256
 				"sig":      params.CreateSignature,
 				"certInfo": []byte{},
 				"pubArea":  params.Public,
 			},
-		}}, nil, newBadAttestationStatementError("certInfo is empty")},
+		}}, nil, newBadAttestationStatementError("certInfo is empty"), nil},
 		{"fail alg not present", args{ctx, mustAttestationProvisioner(t, acaRoot), &Challenge{Token: "token"}, jwk, &attestationObject{
 			Format: "tpm",
-			AttStatement: map[string]interface{}{
+			AttStatement: map[string]any{
 				"ver":      "2.0",
-				"x5c":      []interface{}{akCert.Raw, aca.Intermediate.Raw},
+				"x5c":      []any{akCert.Raw, aca.Intermediate.Raw},
 				"sig":      params.CreateSignature,
 				"certInfo": params.CreateAttestation,
 				"pubArea":  params.Public,
 			},
-		}}, nil, newBadAttestationStatementError("invalid alg in attestation statement")},
+		}}, nil, newBadAttestationStatementError("invalid alg in attestation statement"), nil},
 		{"fail alg type", args{ctx, mustAttestationProvisioner(t, acaRoot), &Challenge{Token: "token"}, jwk, &attestationObject{
 			Format: "tpm",
-			AttStatement: map[string]interface{}{
+			AttStatement: map[string]any{
 				"ver":      "2.0",
-				"x5c":      []interface{}{akCert.Raw, aca.Intermediate.Raw},
+				"x5c":      []any{akCert.Raw, aca.Intermediate.Raw},
 				"alg":      int64(0), // invalid alg
 				"sig":      params.CreateSignature,
 				"certInfo": params.CreateAttestation,
 				"pubArea":  params.Public,
 			},
-		}}, nil, newBadAttestationStatementError("invalid alg 0 in attestation statement")},
+		}}, nil, newBadAttestationStatementError("invalid alg 0 in attestation statement"), nil},
 		{"fail attestation verification", args{ctx, mustAttestationProvisioner(t, acaRoot), &Challenge{Token: "token"}, jwk, &attestationObject{
 			Format: "tpm",
-			AttStatement: map[string]interface{}{
+			AttStatement: map[string]any{
 				"ver":      "2.0",
-				"x5c":      []interface{}{akCert.Raw, aca.Intermediate.Raw},
+				"x5c":      []any{akCert.Raw, aca.Intermediate.Raw},
 				"alg":      int64(-257), // RS256
 				"sig":      params.CreateSignature,
 				"certInfo": params.CreateAttestation,
 				"pubArea":  anotherKeyParams.Public,
 			},
-		}}, nil, newBadAttestationStatementError("invalid certification parameters: certification refers to a different key")},
+		}}, nil, newBadAttestationStatementError("invalid certification parameters: certification refers to a different key"), nil},
 		{"fail keyAuthorization", args{ctx, mustAttestationProvisioner(t, acaRoot), &Challenge{Token: "token"}, &jose.JSONWebKey{Key: []byte("not an asymmetric key")}, &attestationObject{
 			Format: "tpm",
-			AttStatement: map[string]interface{}{
+			AttStatement: map[string]any{
 				"ver":      "2.0",
-				"x5c":      []interface{}{akCert.Raw, aca.Intermediate.Raw},
+				"x5c":      []any{akCert.Raw, aca.Intermediate.Raw},
 				"alg":      int64(-257), // RS256
 				"sig":      params.CreateSignature,
 				"certInfo": params.CreateAttestation,
 				"pubArea":  params.Public,
 			},
-		}}, nil, newInternalServerError("failed creating key auth digest: error generating JWK thumbprint: go-jose/go-jose: unknown key type '[]uint8'")},
+		}}, nil, newInternalServerError("failed creating key auth digest: error generating JWK thumbprint: go-jose/go-jose: unknown key type '[]uint8'"), nil},
 		{"fail different keyAuthorization", args{ctx, mustAttestationProvisioner(t, acaRoot), &Challenge{Token: "aDifferentToken"}, jwk, &attestationObject{
 			Format: "tpm",
-			AttStatement: map[string]interface{}{
+			AttStatement: map[string]any{
 				"ver":      "2.0",
-				"x5c":      []interface{}{akCert.Raw, aca.Intermediate.Raw},
+				"x5c":      []any{akCert.Raw, aca.Intermediate.Raw},
 				"alg":      int64(-257), //
 				"sig":      params.CreateSignature,
 				"certInfo": params.CreateAttestation,
 				"pubArea":  params.Public,
 			},
-		}}, nil, newBadAttestationStatementError("key authorization invalid")},
+		}}, nil, newBadAttestationStatementError("key authorization invalid"), nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -861,7 +872,7 @@ func Test_doTPMAttestationFormat(t *testing.T) {
 					},
 				}, got.VerifiedChains)
 				assert.Equal(t, fingerprint, got.Fingerprint)
-				assert.Empty(t, got.PermanentIdentifiers) // currently expected to be always empty
+				assert.Equal(t, tt.expPermanentIdentifiers, got.PermanentIdentifiers)
 			}
 		})
 	}

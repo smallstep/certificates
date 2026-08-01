@@ -1092,16 +1092,6 @@ func doTPMAttestationFormat(_ context.Context, prov Provisioner, ch *Challenge, 
 
 	// TODO(hs): implement revocation check; Verify() doesn't perform CRL check nor OCSP lookup.
 
-	sans, err := x509util.ParseSubjectAlternativeNames(akCert)
-	if err != nil {
-		return nil, WrapDetailedError(ErrorBadAttestationStatementType, err, "failed parsing AK certificate Subject Alternative Names")
-	}
-
-	permanentIdentifiers := make([]string, len(sans.PermanentIdentifiers))
-	for i, pi := range sans.PermanentIdentifiers {
-		permanentIdentifiers[i] = pi.Identifier
-	}
-
 	// extract and validate pubArea, sig, certInfo and alg properties from the request body
 	pubArea, ok := att.AttStatement["pubArea"].([]byte)
 	if !ok {
@@ -1191,6 +1181,11 @@ func doTPMAttestationFormat(_ context.Context, prov Provisioner, ch *Challenge, 
 		return nil, WrapDetailedError(ErrorBadAttestationStatementType, err, "failed getting public key")
 	}
 
+	permanentIdentifiers, err := extractPermanentIdentifiers(akCert)
+	if err != nil {
+		return nil, WrapDetailedError(ErrorBadAttestationStatementType, err, "could not extract permanent identifiers")
+	}
+
 	data := &tpmAttestationData{
 		Certificate:          akCert,
 		VerifiedChains:       verifiedChains,
@@ -1203,6 +1198,63 @@ func doTPMAttestationFormat(_ context.Context, prov Provisioner, ch *Challenge, 
 
 	// TODO(hs): pass more attestation data, so that that can be used/recorded too?
 	return data, nil
+}
+
+func extractPermanentIdentifiers(cert *x509.Certificate) ([]string, error) {
+	sans, err := x509util.ParseSubjectAlternativeNames(cert)
+	if err != nil {
+		return nil, fmt.Errorf("failed parsing AK certificate Subject Alternative Names: %w", err)
+	}
+
+	if len(sans.PermanentIdentifiers) > 0 {
+		permanentIdentifiers := make([]string, len(sans.PermanentIdentifiers))
+		for i, pi := range sans.PermanentIdentifiers {
+			permanentIdentifiers[i] = pi.Identifier
+		}
+		return permanentIdentifiers, nil
+	}
+
+	// if no PermanentIdentifier SANs are available, look for a TPM EK URI
+	// in the URI SANs instead.
+	var permanentIdentifiers []string
+	for _, u := range sans.URIs {
+		ok, err := validateTPMIdentifierURI(u)
+		if err != nil {
+			return nil, fmt.Errorf("failed validating TPM identifier URI: %w", err)
+		}
+		if ok {
+			permanentIdentifiers = append(permanentIdentifiers, u.String())
+		}
+	}
+
+	return permanentIdentifiers, nil
+}
+
+// validateTPMIdentifierURI reports whether the provided URI is a TPM
+// identifier URI.
+func validateTPMIdentifierURI(u *url.URL) (bool, error) {
+	if u == nil {
+		return false, nil
+	}
+
+	if u.Scheme != "urn" {
+		return false, nil
+	}
+
+	if !strings.HasPrefix(u.Opaque, "ek:sha256:") {
+		return false, nil
+	}
+
+	data, err := base64.StdEncoding.DecodeString(u.Opaque[10:])
+	if err != nil {
+		return false, fmt.Errorf("failed base64 decoding URI %q: %w", u.String(), err)
+	}
+
+	if len(data) != 32 {
+		return false, fmt.Errorf("invalid TPM URI length %d", len(data))
+	}
+
+	return true, nil
 }
 
 var (
