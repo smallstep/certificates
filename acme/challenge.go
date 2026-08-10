@@ -1233,15 +1233,7 @@ func extractPermanentIdentifiers(cert *x509.Certificate) ([]string, error) {
 // validateTPMIdentifierURI reports whether the provided URI is a TPM
 // identifier URI.
 func validateTPMIdentifierURI(u *url.URL) (bool, error) {
-	if u == nil {
-		return false, nil
-	}
-
-	if u.Scheme != "urn" {
-		return false, nil
-	}
-
-	if !strings.HasPrefix(u.Opaque, "ek:sha256:") {
+	if u == nil || u.Scheme != "urn" || !strings.HasPrefix(u.Opaque, "ek:sha256:") {
 		return false, nil
 	}
 
