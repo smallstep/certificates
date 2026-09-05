@@ -2,9 +2,7 @@ package authority
 
 import (
 	"context"
-	"crypto/sha256"
 	"crypto/x509"
-	"encoding/hex"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -209,9 +207,14 @@ func (a *Authority) UseToken(ctx context.Context, token string, prov provisioner
 		return nil
 	}
 
+	// Provisioners that cannot derive an identifier from the claims (e.g. an
+	// OIDC token without a nonce) fall back to an identifier derived from the
+	// token itself. It must be computed from the canonical encoding of the
+	// token, as the same signed token has multiple valid spellings.
 	if reuseKey == "" {
-		sum := sha256.Sum256([]byte(token))
-		reuseKey = strings.ToLower(hex.EncodeToString(sum[:]))
+		if reuseKey, err = provisioner.TokenID(token); err != nil {
+			return errs.Wrap(http.StatusInternalServerError, err, "failed when attempting to store token")
+		}
 	}
 
 	ok, err := a.db.UseToken(reuseKey, token)
