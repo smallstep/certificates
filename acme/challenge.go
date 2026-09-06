@@ -79,6 +79,16 @@ var (
 	StrictFQDN bool
 )
 
+const (
+	// maxKeyAuthorizationSize is the maximum number of bytes read from the body of
+	// an http-01 challenge response.
+	maxKeyAuthorizationSize = 1024
+
+	// maxResponseHeaderBytes is the maximum number of bytes read from the headers
+	// of an http-01 challenge response.
+	maxResponseHeaderBytes = 16 << 10
+)
+
 // Challenge represents an ACME response Challenge type.
 type Challenge struct {
 	ID              string        `json:"-"`
@@ -163,11 +173,15 @@ func http01Validate(ctx context.Context, ch *Challenge, db DB, jwk *jose.JSONWeb
 			"error doing http GET for url %s with status code %d", u, resp.StatusCode))
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxKeyAuthorizationSize+1))
 	if err != nil {
-		return WrapErrorISE(err, "error reading "+
-			"response body for url %s", u)
+		return WrapErrorISE(err, "error reading response body for url %s", u)
 	}
+	if len(body) > maxKeyAuthorizationSize {
+		return storeError(ctx, db, ch, true, NewError(ErrorRejectedIdentifierType,
+			"response body for url %s exceeds %d bytes", u, maxKeyAuthorizationSize))
+	}
+
 	keyAuth := strings.TrimSpace(string(body))
 
 	expected, err := KeyAuthorization(ch.Token, jwk)

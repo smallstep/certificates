@@ -1,0 +1,371 @@
+package acme
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"go.step.sm/crypto/jose"
+)
+
+// endlessBody stands in for a validation target that never stops sending. It
+// fails the read once the caller has taken far more than a key authorization
+// could ever be, so an unbounded io.ReadAll surfaces as a test failure instead
+// of hanging the suite.
+type endlessBody struct{ read int64 }
+
+func (b *endlessBody) Read(p []byte) (int, error) {
+	if b.read > 1<<20 {
+		return 0, errors.New("body read was not bounded")
+	}
+	for i := range p {
+		p[i] = 'A'
+	}
+	b.read += int64(len(p))
+	return len(p), nil
+}
+
+func (b *endlessBody) Close() error { return nil }
+
+func TestHTTP01Validate_boundsResponseBody(t *testing.T) {
+	body := &endlessBody{}
+
+	ch := &Challenge{
+		ID:     "chID",
+		Token:  "token",
+		Type:   HTTP01,
+		Status: StatusPending,
+		Value:  "zap.internal",
+	}
+
+	jwk, err := jose.GenerateJWK("EC", "P-256", "ES256", "sig", "", 0)
+	require.NoError(t, err)
+
+	vc := &mockClient{
+		get: func(string) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
+		},
+	}
+
+	var stored *Challenge
+	db := &MockDB{
+		MockUpdateChallenge: func(_ context.Context, updch *Challenge) error {
+			stored = updch
+			return nil
+		},
+	}
+
+	ctx := NewClientContext(context.Background(), vc)
+	require.NoError(t, http01Validate(ctx, ch, db, jwk))
+
+	assert.LessOrEqual(t, body.read, int64(maxKeyAuthorizationSize+1),
+		"http01Validate read more of the response body than the key authorization limit")
+
+	// Reading past the limit is what rejects the challenge; the body is never
+	// compared.
+	require.NotNil(t, stored)
+	assert.Equal(t, StatusInvalid, stored.Status)
+	require.NotNil(t, stored.Error)
+	assert.Equal(t, "urn:ietf:params:acme:error:rejectedIdentifier", stored.Error.Type)
+
+	// None of the oversized body is handed back to the ACME client.
+	b, err := json.Marshal(stored)
+	require.NoError(t, err)
+	assert.NotContains(t, string(b), strings.Repeat("A", 64))
+}
+
+// The fetched body is attacker-controlled and must not travel back to the ACME
+// client. It lands in Error.Err, which is not serialized; everything else on
+// the challenge is. This drives http01Validate itself, because the invariant
+// belongs to the call site: an error built with NewDetailedError instead of
+// NewError would fold the body into the serialized detail.
+func TestHTTP01Validate_doesNotReflectBodyToClient(t *testing.T) {
+	const marker = "internal-response-body-DO-NOT-REFLECT"
+
+	ch := &Challenge{
+		ID:     "chID",
+		Token:  "token",
+		Type:   HTTP01,
+		Status: StatusPending,
+		Value:  "zap.internal",
+	}
+
+	jwk, err := jose.GenerateJWK("EC", "P-256", "ES256", "sig", "", 0)
+	require.NoError(t, err)
+
+	vc := &mockClient{
+		get: func(string) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(marker)),
+			}, nil
+		},
+	}
+
+	var stored *Challenge
+	db := &MockDB{
+		MockUpdateChallenge: func(_ context.Context, updch *Challenge) error {
+			stored = updch
+			return nil
+		},
+	}
+
+	ctx := NewClientContext(context.Background(), vc)
+	require.NoError(t, http01Validate(ctx, ch, db, jwk))
+
+	require.NotNil(t, stored)
+	require.NotNil(t, stored.Error)
+	assert.Equal(t, StatusInvalid, stored.Status)
+
+	// The body did reach the error, so the assertions below are about the
+	// code path that actually carries it, not a path that never sees it.
+	require.Error(t, stored.Error.Err)
+	require.Contains(t, stored.Error.Err.Error(), marker)
+
+	// GetChallenge renders the stored challenge to the POSTing account and
+	// acme/db/nosql persists the same struct, so marshaling it is what both
+	// boundaries do with the body.
+	b, err := json.Marshal(stored)
+	require.NoError(t, err)
+	assert.NotContains(t, string(b), marker,
+		"the fetched response body is serialized onto the challenge returned to the ACME client")
+
+	assert.NotContains(t, stored.Error.Detail, marker)
+	assert.Equal(t, "The server will not issue certificates for the identifier", stored.Error.Detail)
+
+	// ToLog marshals the same struct for the request log.
+	logged, err := stored.ToLog()
+	require.NoError(t, err)
+	assert.NotContains(t, logged, marker)
+}
+
+func TestCheckRedirect(t *testing.T) {
+	req := func(rawurl string) *http.Request {
+		u, err := url.Parse(rawurl)
+		require.NoError(t, err)
+		return &http.Request{URL: u}
+	}
+
+	assert.NoError(t, checkRedirect(req("http://example.com"), nil))
+	assert.NoError(t, checkRedirect(req("https://example.com"), make([]*http.Request, 9)))
+
+	assert.Error(t, checkRedirect(req("http://example.com"), make([]*http.Request, maxRedirects)))
+	assert.Error(t, checkRedirect(req("file:///etc/passwd"), nil))
+	assert.Error(t, checkRedirect(req("gopher://example.com:11211/"), nil))
+
+	// The ports an http-01 validation can reach without a redirect: 80 by
+	// default, and 443 once a target redirects to https.
+	assert.NoError(t, checkRedirect(req("http://example.com:80"), nil))
+	assert.NoError(t, checkRedirect(req("https://example.com:443"), nil))
+	assert.NoError(t, checkRedirect(req("http://example.com:443"), nil))
+	assert.NoError(t, checkRedirect(req("https://example.com:80"), nil))
+
+	// Any other port would hand the applicant reach the identifier it ordered
+	// never had. The scheme is allowed in each of these, so they fail on the
+	// port alone.
+	assert.Error(t, checkRedirect(req("http://example.com:8080"), nil))
+	assert.Error(t, checkRedirect(req("http://10.0.0.7:6379"), nil))
+	assert.Error(t, checkRedirect(req("https://vault.internal:8200"), nil))
+	assert.Error(t, checkRedirect(req("http://[::1]:2379"), nil))
+}
+
+// A CA started with --insecure --acme-http-port validates against that port,
+// so a redirect back to it has to be followed. The allowance is read at call
+// time: InsecurePortHTTP01 is set from commands/app.go long after this package
+// is initialized, so a port captured into allowedPorts at init would always be
+// the zero value, and the allowance would never apply to the configured port.
+func TestCheckRedirect_insecurePort(t *testing.T) {
+	req := func(t *testing.T, rawurl string) *http.Request {
+		t.Helper()
+		u, err := url.Parse(rawurl)
+		require.NoError(t, err)
+		return &http.Request{URL: u}
+	}
+
+	tests := []struct {
+		name         string
+		insecurePort int
+		rawurl       string
+		wantErr      bool
+	}{
+		// The standard ports stay allowed whether or not an insecure port is
+		// configured; configuring one must not narrow the set to itself.
+		{"default/implicit-port", 0, "http://example.com/", false},
+		{"default/80", 0, "http://example.com:80/", false},
+		{"default/443", 0, "https://example.com:443/", false},
+		{"insecure/implicit-port", 8080, "http://example.com/", false},
+		{"insecure/80", 8080, "http://example.com:80/", false},
+		{"insecure/443", 8080, "https://example.com:443/", false},
+
+		// The configured port is allowed only while it is configured.
+		{"default/8080", 0, "http://example.com:8080/", true},
+		{"insecure/8080", 8080, "http://example.com:8080/", false},
+
+		// Everything else stays refused in both configurations.
+		{"default/6379", 0, "http://10.0.0.7:6379/", true},
+		{"insecure/6379", 8080, "http://10.0.0.7:6379/", true},
+
+		// Port 0 is never a validation target. It is listed because the
+		// zero value of InsecurePortHTTP01 formats as "0": if that ever
+		// reaches the allow-list, these two fail.
+		{"default/0", 0, "http://example.com:0/", true},
+		{"insecure/0", 8080, "http://example.com:0/", true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			InsecurePortHTTP01 = tt.insecurePort
+			t.Cleanup(func() { InsecurePortHTTP01 = 0 })
+
+			err := checkRedirect(req(t, tt.rawurl), nil)
+			if tt.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			assert.NoError(t, err)
+		})
+	}
+}
+
+func TestNewClient_setsCheckRedirect(t *testing.T) {
+	c, ok := NewClient().(*client)
+	require.True(t, ok)
+	require.NotNil(t, c.http.CheckRedirect)
+
+	u, err := url.Parse("ftp://example.com")
+	require.NoError(t, err)
+	assert.Error(t, c.http.CheckRedirect(&http.Request{URL: u}, nil))
+}
+
+var _ io.ReadCloser = (*endlessBody)(nil)
+
+func TestCheckDialAddress(t *testing.T) {
+	assert.NoError(t, checkDialAddress("tcp4", "93.184.216.34:80", nil))
+	assert.NoError(t, checkDialAddress("tcp4", "10.0.0.7:443", nil))
+	assert.NoError(t, checkDialAddress("tcp4", "127.0.0.1:443", nil))
+	assert.NoError(t, checkDialAddress("tcp6", "[2606:2800:220:1:248:1893:25c8:1946]:443", nil))
+
+	// Instance metadata services, including the IPv4-mapped IPv6 spelling of
+	// the address and the remainder of the link-local ranges around them.
+	assert.Error(t, checkDialAddress("tcp4", "169.254.169.254:80", nil))
+	assert.Error(t, checkDialAddress("tcp4", "169.254.0.1:80", nil))
+	assert.Error(t, checkDialAddress("tcp6", "[::ffff:169.254.169.254]:80", nil))
+	assert.Error(t, checkDialAddress("tcp6", "[fd00:ec2::254]:80", nil))
+	assert.Error(t, checkDialAddress("tcp6", "[fe80::1]:80", nil))
+
+	assert.Error(t, checkDialAddress("tcp4", "169.254.169.254", nil))
+	assert.Error(t, checkDialAddress("tcp4", "not-an-address", nil))
+}
+
+func TestNewClient_deniesRedirectToMetadataAddress(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
+	}))
+	t.Cleanup(srv.Close)
+
+	// The redirect passes checkRedirect: the scheme and the port are both
+	// allowed. It is stopped when the connection is dialed, before any packet
+	// leaves the CA.
+	_, err := NewClient().Get(srv.URL)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `dial to "169.254.169.254:80" is not allowed`)
+}
+
+func TestNewClient_deniesRedirectToUnsupportedPort(t *testing.T) {
+	// httptest servers listen on an ephemeral port, which is never 80 or 443.
+	var innerHits atomic.Int64
+	inner := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		innerHits.Add(1)
+	}))
+	t.Cleanup(inner.Close)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, inner.URL, http.StatusFound)
+	}))
+	t.Cleanup(srv.Close)
+
+	_, err := NewClient().Get(srv.URL)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "redirect to unsupported port")
+	assert.Zero(t, innerHits.Load(), "the CA connected to a redirect target on a disallowed port")
+}
+
+// headerServer answers one request with a response whose header block is at
+// least size bytes and a four byte body, then closes. It is a raw listener
+// because net/http will not write a header block this large, and the point is
+// to act like a validation target that is not net/http.
+func headerServer(t *testing.T, size int) string {
+	t.Helper()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		// Drain the request so the client is never blocked writing it.
+		br := bufio.NewReader(conn)
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil || line == "\r\n" {
+				break
+			}
+		}
+
+		var b strings.Builder
+		b.WriteString("HTTP/1.1 200 OK\r\n")
+		for i := 0; b.Len() < size; i++ {
+			fmt.Fprintf(&b, "X-Padding-%d: %s\r\n", i, strings.Repeat("p", 200))
+		}
+		b.WriteString("Content-Length: 4\r\n\r\nkey!")
+
+		// The client hangs up as soon as the limit is exceeded, so a short
+		// write is the expected outcome here, not a failure.
+		_, _ = conn.Write([]byte(b.String()))
+	}()
+
+	t.Cleanup(func() {
+		ln.Close()
+		wg.Wait()
+	})
+
+	return "http://" + ln.Addr().String() + "/"
+}
+
+// maxKeyAuthorizationSize bounds the body only. The response headers come from
+// the same applicant-controlled target, and net/http allows 10 MiB of them when
+// Transport.MaxResponseHeaderBytes is left at zero, which is the memory the
+// body limit exists to deny. This fails if that field is dropped from
+// NewClient.
+func TestNewClient_boundsResponseHeaders(t *testing.T) {
+	resp, err := NewClient().Get(headerServer(t, 8<<10))
+	require.NoError(t, err, "a header block well under the limit must still be accepted")
+	t.Cleanup(func() { resp.Body.Close() })
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+
+	_, err = NewClient().Get(headerServer(t, 4*maxResponseHeaderBytes))
+	require.Error(t, err, "the CA accepted a header block larger than maxResponseHeaderBytes")
+	assert.Contains(t, err.Error(), "response headers exceeded")
+}
