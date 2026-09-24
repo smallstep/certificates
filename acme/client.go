@@ -84,17 +84,17 @@ func checkRedirect(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
-// deniedRanges are the IP ranges the http-01 challenge client refuses to
-// connect to. They hold instance metadata services, which hand out credentials
-// to whoever asks from the instance itself, and no ACME validation target
-// legitimately lives there. The private ranges step-ca commonly issues for are
-// deliberately left reachable.
+// deniedRanges are the IP ranges the challenge client refuses to connect to,
+// for http-01 and tls-alpn-01 alike. They hold instance metadata services,
+// which hand out credentials to whoever asks from the instance itself, and no
+// ACME validation target legitimately lives there. The private ranges step-ca
+// commonly issues for are deliberately left reachable.
 //
 // This is defense in depth and is deliberately not exhaustive: an enumerative
-// deny list never is. What keeps a validation fetch blind is that
-// http01Validate builds its errors with NewError rather than NewDetailedError,
-// so no fetched byte reaches the ACME client. These ranges are the endpoints
-// where an unauthenticated GET on its own is already enough to matter.
+// deny list never is. What keeps an http-01 fetch blind is that http01Validate
+// builds its errors with NewError rather than NewDetailedError, so no fetched
+// byte reaches the ACME client. These ranges are the endpoints where an
+// unauthenticated request on its own is already enough to matter.
 var deniedRanges = []netip.Prefix{
 	netip.MustParsePrefix("169.254.0.0/16"),     // IPv4 link-local, holds 169.254.169.254: AWS, GCP, Azure and Oracle IMDS
 	netip.MustParsePrefix("fe80::/10"),          // IPv6 link-local
@@ -159,7 +159,10 @@ func isDeniedAddress(addr netip.Addr) bool {
 
 // NewClient returns an implementation of Client for verifying ACME challenges.
 func NewClient() Client {
-	httpDialer := &net.Dialer{
+	// One dialer for both validators: the http-01 transport below and the
+	// tls-alpn-01 TLSDial, so the denied ranges are one policy rather than two
+	// that can drift apart.
+	dialer := &net.Dialer{
 		Timeout: 30 * time.Second,
 		Control: checkDialAddress,
 	}
@@ -170,7 +173,7 @@ func NewClient() Client {
 			CheckRedirect: checkRedirect,
 			Transport: &http.Transport{
 				Proxy:                  http.ProxyFromEnvironment,
-				DialContext:            httpDialer.DialContext,
+				DialContext:            dialer.DialContext,
 				MaxResponseHeaderBytes: maxResponseHeaderBytes,
 				DisableKeepAlives:      true,
 				TLSClientConfig: &tls.Config{
@@ -186,9 +189,7 @@ func NewClient() Client {
 				},
 			},
 		},
-		dialer: &net.Dialer{
-			Timeout: 30 * time.Second,
-		},
+		dialer: dialer,
 	}
 }
 

@@ -3,6 +3,7 @@ package acme
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -153,6 +155,74 @@ func TestHTTP01Validate_doesNotReflectBodyToClient(t *testing.T) {
 	assert.NotContains(t, logged, marker)
 }
 
+// A body of exactly maxKeyAuthorizationSize bytes is within the limit and still
+// validates; one byte more is refused outright rather than truncated.
+//
+// The distinction is the whole point of reading maxKeyAuthorizationSize+1 and
+// rejecting on overflow. Reading only maxKeyAuthorizationSize would truncate an
+// oversized body back down to something that compares equal: padding the key
+// authorization out to exactly the limit hides whatever follows it, so a
+// response no conforming ACME server would accept would validate.
+func TestHTTP01Validate_bodySizeBoundary(t *testing.T) {
+	jwk, err := jose.GenerateJWK("EC", "P-256", "ES256", "sig", "", 0)
+	require.NoError(t, err)
+
+	keyAuth, err := KeyAuthorization("token", jwk)
+	require.NoError(t, err)
+
+	// The key authorization padded with spaces to exactly the limit. TrimSpace
+	// reduces it back to keyAuth, so whether the challenge validates turns
+	// entirely on how much of the body was read.
+	atLimit := keyAuth + strings.Repeat(" ", maxKeyAuthorizationSize-len(keyAuth))
+	require.Len(t, atLimit, maxKeyAuthorizationSize)
+
+	tests := []struct {
+		name       string
+		body       string
+		wantStatus Status
+	}{
+		{"at-limit", atLimit, StatusValid},
+		{"one-byte-over", atLimit + " ", StatusInvalid},
+		{"padded-to-limit-then-garbage", atLimit + "EXTRA-GARBAGE-AFTER-THE-LIMIT", StatusInvalid},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ch := &Challenge{
+				ID:     "chID",
+				Token:  "token",
+				Type:   HTTP01,
+				Status: StatusPending,
+				Value:  "zap.internal",
+			}
+
+			vc := &mockClient{
+				get: func(string) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       io.NopCloser(strings.NewReader(tt.body)),
+					}, nil
+				},
+			}
+
+			var stored *Challenge
+			db := &MockDB{
+				MockUpdateChallenge: func(_ context.Context, updch *Challenge) error {
+					stored = updch
+					return nil
+				},
+			}
+
+			ctx := NewClientContext(context.Background(), vc)
+			require.NoError(t, http01Validate(ctx, ch, db, jwk))
+
+			require.NotNil(t, stored)
+			assert.Equal(t, tt.wantStatus, stored.Status,
+				"a %d byte body was handled as if it were within the limit", len(tt.body))
+		})
+	}
+}
+
 func TestCheckRedirect(t *testing.T) {
 	req := func(rawurl string) *http.Request {
 		u, err := url.Parse(rawurl)
@@ -253,6 +323,55 @@ func TestNewClient_setsCheckRedirect(t *testing.T) {
 
 var _ io.ReadCloser = (*endlessBody)(nil)
 
+// Both validators dial a host the applicant named, so both are held to the
+// deny list. tls-alpn-01 follows no redirects, so the reachable host is the
+// ordered identifier that already passed order-time policy; the point is that
+// one dialer means one policy, which cannot drift.
+//
+// 127.0.0.0/8 stands in for a denied range so the test needs no route to a real
+// metadata endpoint and can count what reaches the listener.
+func TestNewClient_appliesDeniedRangesToBothValidators(t *testing.T) {
+	deniedRanges = append(deniedRanges, netip.MustParsePrefix("127.0.0.0/8"))
+	t.Cleanup(func() { deniedRanges = deniedRanges[:len(deniedRanges)-1] })
+
+	var accepted atomic.Int64
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			conn.Close()
+		}
+	}()
+	t.Cleanup(func() {
+		ln.Close()
+		wg.Wait()
+	})
+
+	c := NewClient()
+
+	// tls-alpn-01.
+	//nolint:gosec // the CA does not verify the challenge target's certificate
+	_, err = c.TLSDial("tcp", ln.Addr().String(), &tls.Config{InsecureSkipVerify: true})
+	require.Error(t, err, "TLSDial connected to a denied address")
+	assert.Contains(t, err.Error(), "is not allowed")
+
+	// http-01, as a control: it was already covered, and must stay so.
+	_, err = c.Get("http://" + ln.Addr().String() + "/")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "is not allowed")
+
+	assert.Zero(t, accepted.Load(), "a connection reached a denied address")
+}
+
 func TestCheckDialAddress(t *testing.T) {
 	assert.NoError(t, checkDialAddress("tcp4", "93.184.216.34:80", nil))
 	assert.NoError(t, checkDialAddress("tcp4", "10.0.0.7:443", nil))
@@ -281,7 +400,7 @@ func TestCheckDialAddress(t *testing.T) {
 	assert.Error(t, checkDialAddress("tcp4", "100.100.100.200:80", nil)) // Alibaba Cloud
 	assert.Error(t, checkDialAddress("tcp4", "168.63.129.16:80", nil))   // Azure WireServer
 
-	// Their neighbours are ordinary addresses and stay reachable: these are
+	// Their neighbors are ordinary addresses and stay reachable: these are
 	// /32 entries, not ranges.
 	assert.NoError(t, checkDialAddress("tcp4", "100.100.100.201:80", nil))
 	assert.NoError(t, checkDialAddress("tcp4", "168.63.129.17:80", nil))
