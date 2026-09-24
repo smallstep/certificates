@@ -134,6 +134,7 @@ func NewClient() Client {
 				Proxy:                  http.ProxyFromEnvironment,
 				DialContext:            httpDialer.DialContext,
 				MaxResponseHeaderBytes: maxResponseHeaderBytes,
+				DisableKeepAlives:      true,
 				TLSClientConfig: &tls.Config{
 					// An http-01 challenge starts as plaintext HTTP and may be
 					// redirected to HTTPS. The applicant is not authenticated by
