@@ -277,6 +277,25 @@ func TestCheckDialAddress(t *testing.T) {
 	// A zone on an address outside the denied ranges is still allowed.
 	assert.NoError(t, checkDialAddress("tcp6", "[2606:2800:220:1:248:1893:25c8:1946%en0]:443", nil))
 
+	// Metadata services that do not live on a link-local address.
+	assert.Error(t, checkDialAddress("tcp4", "100.100.100.200:80", nil)) // Alibaba Cloud
+	assert.Error(t, checkDialAddress("tcp4", "168.63.129.16:80", nil))   // Azure WireServer
+
+	// Their neighbours are ordinary addresses and stay reachable: these are
+	// /32 entries, not ranges.
+	assert.NoError(t, checkDialAddress("tcp4", "100.100.100.201:80", nil))
+	assert.NoError(t, checkDialAddress("tcp4", "168.63.129.17:80", nil))
+
+	// The NAT64 well-known prefix embeds an IPv4 address in its low 32 bits,
+	// which on a NAT64 network is what the dial actually reaches.
+	assert.Error(t, checkDialAddress("tcp6", "[64:ff9b::a9fe:a9fe]:80", nil)) // 169.254.169.254
+	assert.Error(t, checkDialAddress("tcp6", "[64:ff9b::6464:64c8]:80", nil)) // 100.100.100.200
+	assert.Error(t, checkDialAddress("tcp6", "[64:ff9b::a83f:8110]:80", nil)) // 168.63.129.16
+
+	// A NAT64 address embedding an address that is not denied is still allowed,
+	// so the prefix itself is not blanket-refused.
+	assert.NoError(t, checkDialAddress("tcp6", "[64:ff9b::5db8:d822]:80", nil)) // 93.184.216.34
+
 	assert.Error(t, checkDialAddress("tcp4", "169.254.169.254", nil))
 	assert.Error(t, checkDialAddress("tcp4", "not-an-address", nil))
 }

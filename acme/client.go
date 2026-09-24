@@ -84,17 +84,30 @@ func checkRedirect(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
-// deniedRanges are the IP ranges the challenge client refuses to connect to.
-// They hold the link-local instance metadata services of the major clouds
-// (169.254.169.254 on AWS, GCP and Azure; fd00:ec2::254 on AWS over IPv6),
-// which hand out credentials to whoever asks from the instance itself. No ACME
-// validation target legitimately lives there, so they are denied outright while
-// the private ranges step-ca commonly issues for are left reachable.
+// deniedRanges are the IP ranges the http-01 challenge client refuses to
+// connect to. They hold instance metadata services, which hand out credentials
+// to whoever asks from the instance itself, and no ACME validation target
+// legitimately lives there. The private ranges step-ca commonly issues for are
+// deliberately left reachable.
+//
+// This is defense in depth and is deliberately not exhaustive: an enumerative
+// deny list never is. What keeps a validation fetch blind is that
+// http01Validate builds its errors with NewError rather than NewDetailedError,
+// so no fetched byte reaches the ACME client. These ranges are the endpoints
+// where an unauthenticated GET on its own is already enough to matter.
 var deniedRanges = []netip.Prefix{
-	netip.MustParsePrefix("169.254.0.0/16"), // IPv4 link-local
-	netip.MustParsePrefix("fe80::/10"),      // IPv6 link-local
-	netip.MustParsePrefix("fd00:ec2::/64"),  // AWS IPv6 instance metadata
+	netip.MustParsePrefix("169.254.0.0/16"),     // IPv4 link-local, holds 169.254.169.254: AWS, GCP, Azure and Oracle IMDS
+	netip.MustParsePrefix("fe80::/10"),          // IPv6 link-local
+	netip.MustParsePrefix("fd00:ec2::/64"),      // AWS IMDS over IPv6
+	netip.MustParsePrefix("100.100.100.200/32"), // Alibaba Cloud ECS IMDS
+	netip.MustParsePrefix("168.63.129.16/32"),   // Azure WireServer
 }
+
+// nat64WellKnownPrefix is the prefix reserved by RFC 6052 for embedding an IPv4
+// address in the low 32 bits of an IPv6 address. On a network running NAT64,
+// dialing one of these reaches the embedded IPv4 address, so it is another way
+// to spell an entry in deniedRanges, much as an IPv4-mapped address is.
+var nat64WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")
 
 // checkDialAddress refuses to connect to a denied address. It is used as the
 // [net.Dialer] control function, so it runs after name resolution on the
@@ -115,13 +128,33 @@ func checkDialAddress(_, address string, _ syscall.RawConn) error {
 	// only dialable with a zone, which is the form net.Dialer passes here, so
 	// without this the fe80::/10 entry would match nothing that could connect.
 	addr := addrPort.Addr().Unmap().WithZone("")
-	for _, denied := range deniedRanges {
-		if denied.Contains(addr) {
+	if isDeniedAddress(addr) {
+		return fmt.Errorf("dial to %q is not allowed", address)
+	}
+
+	// NAT64 translates the low 32 bits back into an IPv4 address, so a denied
+	// IPv4 endpoint stays reachable through the well-known prefix unless the
+	// embedded address is checked too.
+	if nat64WellKnownPrefix.Contains(addr) {
+		b := addr.As16()
+		if isDeniedAddress(netip.AddrFrom4([4]byte(b[12:]))) {
 			return fmt.Errorf("dial to %q is not allowed", address)
 		}
 	}
 
 	return nil
+}
+
+// isDeniedAddress reports whether addr falls in one of the denied ranges. The
+// address must already be unmapped and free of a zone.
+func isDeniedAddress(addr netip.Addr) bool {
+	for _, denied := range deniedRanges {
+		if denied.Contains(addr) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // NewClient returns an implementation of Client for verifying ACME challenges.
