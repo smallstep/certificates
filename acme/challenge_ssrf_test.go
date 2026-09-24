@@ -267,6 +267,16 @@ func TestCheckDialAddress(t *testing.T) {
 	assert.Error(t, checkDialAddress("tcp6", "[fd00:ec2::254]:80", nil))
 	assert.Error(t, checkDialAddress("tcp6", "[fe80::1]:80", nil))
 
+	// net.Dialer hands the control function TCPAddr.String(), zone included, so
+	// the zoned spelling is the one a link-local target actually dials with.
+	// url.Parse turns a Location of http://[fe80::1%25en0]/ into this host.
+	assert.Error(t, checkDialAddress("tcp6", "[fe80::1%en0]:80", nil))
+	assert.Error(t, checkDialAddress("tcp6", "[fe80::1%2]:80", nil))
+	assert.Error(t, checkDialAddress("tcp6", "[fe80::1%25]:80", nil))
+
+	// A zone on an address outside the denied ranges is still allowed.
+	assert.NoError(t, checkDialAddress("tcp6", "[2606:2800:220:1:248:1893:25c8:1946%en0]:443", nil))
+
 	assert.Error(t, checkDialAddress("tcp4", "169.254.169.254", nil))
 	assert.Error(t, checkDialAddress("tcp4", "not-an-address", nil))
 }

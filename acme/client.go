@@ -109,7 +109,12 @@ func checkDialAddress(_, address string, _ syscall.RawConn) error {
 		return fmt.Errorf("error parsing address %q: %w", address, err)
 	}
 
-	addr := addrPort.Addr().Unmap()
+	// The zone is stripped before the prefix check: netip.Prefix.Contains
+	// reports false for any address carrying one, so a zoned literal such as
+	// [fe80::1%en0] would otherwise miss every prefix. A link-local address is
+	// only dialable with a zone, which is the form net.Dialer passes here, so
+	// without this the fe80::/10 entry would match nothing that could connect.
+	addr := addrPort.Addr().Unmap().WithZone("")
 	for _, denied := range deniedRanges {
 		if denied.Contains(addr) {
 			return fmt.Errorf("dial to %q is not allowed", address)
