@@ -372,6 +372,38 @@ func TestNewClient_appliesDeniedRangesToBothValidators(t *testing.T) {
 	assert.Zero(t, accepted.Load(), "a connection reached a denied address")
 }
 
+// RFC 6052 §2.4 publishes one IPv4-embedded address per prefix length, each
+// encoding 192.0.2.33. Extracting with nat64Layouts has to reproduce it.
+//
+// This pins the offsets to the specification rather than to this package's
+// reading of it: the vectors in TestCheckDialAddress were themselves derived
+// from these offsets, so on their own they would pass just as happily if the
+// table were wrong.
+func TestNAT64Layouts_matchRFC6052Vectors(t *testing.T) {
+	vectors := map[int]string{
+		32: "2001:db8:c000:221::",
+		40: "2001:db8:1c0:2:21::",
+		48: "2001:db8:122:c000:2:2100::",
+		56: "2001:db8:122:3c0:0:221::",
+		64: "2001:db8:122:344:c0:2:2100::",
+		96: "2001:db8:122:344::192.0.2.33",
+	}
+
+	require.Len(t, nat64Layouts, len(vectors), "every layout must have a vector")
+
+	for length, offsets := range nat64Layouts {
+		vector, ok := vectors[length]
+		require.True(t, ok, "no RFC 6052 vector for a /%d prefix", length)
+
+		addr, err := netip.ParseAddr(vector)
+		require.NoError(t, err)
+
+		b := addr.As16()
+		embedded := netip.AddrFrom4([4]byte{b[offsets[0]], b[offsets[1]], b[offsets[2]], b[offsets[3]]})
+		assert.Equal(t, "192.0.2.33", embedded.String(), "RFC 6052 §2.4 vector for a /%d prefix", length)
+	}
+}
+
 func TestCheckDialAddress(t *testing.T) {
 	assert.NoError(t, checkDialAddress("tcp4", "93.184.216.34:80", nil))
 	assert.NoError(t, checkDialAddress("tcp4", "10.0.0.7:443", nil))
@@ -411,9 +443,34 @@ func TestCheckDialAddress(t *testing.T) {
 	assert.Error(t, checkDialAddress("tcp6", "[64:ff9b::6464:64c8]:80", nil)) // 100.100.100.200
 	assert.Error(t, checkDialAddress("tcp6", "[64:ff9b::a83f:8110]:80", nil)) // 168.63.129.16
 
+	// RFC 8215 reserves a second prefix for translation inside one network. It
+	// is a /48 allocation a deployment derives its own prefix from, and RFC 6052
+	// puts the embedded address in different bytes for each prefix length, so
+	// every length it permits has to be decoded. These are the four spellings of
+	// 169.254.169.254 a NAT64 gateway under that allocation would translate.
+	assert.Error(t, checkDialAddress("tcp6", "[64:ff9b:1:a9fe:a9:fe00::]:80", nil))      // /48
+	assert.Error(t, checkDialAddress("tcp6", "[64:ff9b:1:aba9:fe:a9fe::]:80", nil))      // /56
+	assert.Error(t, checkDialAddress("tcp6", "[64:ff9b:1:abcd:a9:fea9:fe00:0]:80", nil)) // /64
+	assert.Error(t, checkDialAddress("tcp6", "[64:ff9b:1::a9fe:a9fe]:80", nil))          // /96
+
+	// The same four for 100.100.100.200.
+	assert.Error(t, checkDialAddress("tcp6", "[64:ff9b:1:6464:64:c800::]:80", nil))      // /48
+	assert.Error(t, checkDialAddress("tcp6", "[64:ff9b:1:ab64:64:64c8::]:80", nil))      // /56
+	assert.Error(t, checkDialAddress("tcp6", "[64:ff9b:1:abcd:64:6464:c800:0]:80", nil)) // /64
+	assert.Error(t, checkDialAddress("tcp6", "[64:ff9b:1::6464:64c8]:80", nil))          // /96
+
+	assert.Error(t, checkDialAddress("tcp6", "[64:ff9b:1:abcd::a9fe:a9fe]:80", nil)) // a /96 taken from that /48
+
 	// A NAT64 address embedding an address that is not denied is still allowed,
-	// so the prefix itself is not blanket-refused.
-	assert.NoError(t, checkDialAddress("tcp6", "[64:ff9b::5db8:d822]:80", nil)) // 93.184.216.34
+	// so neither prefix is blanket-refused.
+	assert.NoError(t, checkDialAddress("tcp6", "[64:ff9b::5db8:d822]:80", nil))            // 93.184.216.34
+	assert.NoError(t, checkDialAddress("tcp6", "[64:ff9b:1::5db8:d822]:80", nil))          // 93.184.216.34, /96
+	assert.NoError(t, checkDialAddress("tcp6", "[64:ff9b:1:abcd:5d:b8d8:2200:0]:80", nil)) // 93.184.216.34, /64
+	assert.NoError(t, checkDialAddress("tcp6", "[64:ff9b:1:5db8:d8:2200::]:80", nil))      // 93.184.216.34, /48
+
+	// The space between the two prefixes is unallocated and is not NAT64, so it
+	// is not translated. Collapsing both into 64:ff9b::/47 would sweep it in.
+	assert.NoError(t, checkDialAddress("tcp6", "[64:ff9b:0:1::a9fe:a9fe]:80", nil))
 
 	assert.Error(t, checkDialAddress("tcp4", "169.254.169.254", nil))
 	assert.Error(t, checkDialAddress("tcp4", "not-an-address", nil))
@@ -425,10 +482,26 @@ func TestNewClient_deniesRedirectToMetadataAddress(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
+	c := NewClient()
+
+	// This test is about the dial control, so it has to reach the dial. With a
+	// proxy configured the address dialed is the proxy's, and the redirect
+	// target is never dialed at all, so the assertion below would fail for a
+	// reason that has nothing to do with the deny list. Clearing the
+	// environment would not be enough: http.ProxyFromEnvironment caches its
+	// configuration in a sync.Once on first use, so by the time this test runs
+	// another one may already have latched it. Pin a direct dial instead.
+	//
+	// That a proxy bypasses the deny list entirely is a real and known gap,
+	// recorded on checkDialAddress; it is not what this test covers.
+	transport, ok := c.(*client).http.Transport.(*http.Transport)
+	require.True(t, ok)
+	transport.Proxy = nil
+
 	// The redirect passes checkRedirect: the scheme and the port are both
 	// allowed. It is stopped when the connection is dialed, before any packet
 	// leaves the CA.
-	_, err := NewClient().Get(srv.URL)
+	_, err := c.Get(srv.URL)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), `dial to "169.254.169.254:80" is not allowed`)
 }
