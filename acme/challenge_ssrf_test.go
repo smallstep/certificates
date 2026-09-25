@@ -416,6 +416,7 @@ func TestCheckDialAddress(t *testing.T) {
 	assert.Error(t, checkDialAddress("tcp4", "169.254.0.1:80", nil))
 	assert.Error(t, checkDialAddress("tcp6", "[::ffff:169.254.169.254]:80", nil))
 	assert.Error(t, checkDialAddress("tcp6", "[fd00:ec2::254]:80", nil))
+	assert.Error(t, checkDialAddress("tcp6", "[fd00:c1::a9fe:a9fe]:80", nil))
 	assert.Error(t, checkDialAddress("tcp6", "[fe80::1]:80", nil))
 
 	// net.Dialer hands the control function TCPAddr.String(), zone included, so

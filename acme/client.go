@@ -96,9 +96,10 @@ func checkRedirect(req *http.Request, via []*http.Request) error {
 // byte reaches the ACME client. These ranges are the endpoints where an
 // unauthenticated request on its own is already enough to matter.
 var deniedRanges = []netip.Prefix{
-	netip.MustParsePrefix("169.254.0.0/16"),     // IPv4 link-local, holds 169.254.169.254: AWS, GCP, Azure and Oracle IMDS
+	netip.MustParsePrefix("169.254.0.0/16"),     // IPv4 link-local, holds 169.254.169.254: AWS, GCP, Azure and Oracle IMDS over IPv4
 	netip.MustParsePrefix("fe80::/10"),          // IPv6 link-local
 	netip.MustParsePrefix("fd00:ec2::/64"),      // AWS IMDS over IPv6
+	netip.MustParsePrefix("fd00:c1::/64"),       // Oracle Cloud IMDS over IPv6, fd00:c1::a9fe:a9fe
 	netip.MustParsePrefix("100.100.100.200/32"), // Alibaba Cloud ECS IMDS
 	netip.MustParsePrefix("168.63.129.16/32"),   // Azure WireServer
 }
