@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -156,6 +157,14 @@ func (o *Order) getAuthorizationFingerprint(ctx context.Context, db DB) (string,
 		// be only one for a permanent identifier.
 		if az.Fingerprint != "" {
 			return az.Fingerprint, nil
+		}
+		// A valid device-attest-01 challenge always stores the attested key
+		// fingerprint in its authorization. Fail if it's missing, so a
+		// certificate is never issued for a key that was not attested.
+		if slices.ContainsFunc(az.Challenges, func(ch *Challenge) bool {
+			return ch.Type == DEVICEATTEST01 && ch.Status == StatusValid
+		}) {
+			return "", NewError(ErrorUnauthorizedType, "authorization %s is missing the attested key fingerprint", azID)
 		}
 	}
 	return "", nil

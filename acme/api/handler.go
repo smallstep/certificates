@@ -7,6 +7,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -333,18 +334,42 @@ func GetChallenge(w http.ResponseWriter, r *http.Request) {
 	// body (rather than an empty JSON block) and strict enforcement would
 	// render these clients broken.
 
+	// Load the challenge and the authorization in the URL, and verify that the
+	// account owns both and that the challenge belongs to the authorization.
 	azID := chi.URLParam(r, "authzID")
 	ch, err := db.GetChallenge(ctx, chi.URLParam(r, "chID"), azID)
 	if err != nil {
 		render.Error(w, r, acme.WrapErrorISE(err, "error retrieving challenge"))
 		return
 	}
-	ch.AuthorizationID = azID
 	if acc.ID != ch.AccountID {
 		render.Error(w, r, acme.NewError(acme.ErrorUnauthorizedType,
 			"account '%s' does not own challenge '%s'", acc.ID, ch.ID))
 		return
 	}
+
+	az, err := db.GetAuthorization(ctx, azID)
+	if err != nil {
+		render.Error(w, r, acme.WrapErrorISE(err, "error retrieving authorization"))
+		return
+	}
+	if acc.ID != az.AccountID {
+		render.Error(w, r, acme.NewError(acme.ErrorUnauthorizedType,
+			"account '%s' does not own authorization '%s'", acc.ID, az.ID))
+		return
+	}
+	if !slices.ContainsFunc(az.Challenges, func(c *acme.Challenge) bool {
+		return c.ID == ch.ID
+	}) {
+		render.Error(w, r, acme.NewError(acme.ErrorUnauthorizedType,
+			"challenge '%s' does not belong to authorization '%s'", ch.ID, az.ID))
+		return
+	}
+
+	// Update challenge with the authorization id.
+	ch.AuthorizationID = az.ID
+
+	// Validate pending challenge.
 	jwk, err := jwkFromContext(ctx)
 	if err != nil {
 		render.Error(w, r, err)

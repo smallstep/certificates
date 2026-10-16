@@ -2619,6 +2619,20 @@ func TestOrder_getAuthorizationFingerprint(t *testing.T) {
 				return &Authorization{ID: id, Fingerprint: "fingerprint", Status: StatusValid}, nil
 			},
 		}}, "fingerprint", false},
+		{"ok pending device-attest-01", fields{[]string{"az1"}}, args{ctx, &MockDB{
+			MockGetAuthorization: func(ctx context.Context, id string) (*Authorization, error) {
+				return &Authorization{ID: id, Status: StatusPending, Challenges: []*Challenge{
+					{ID: "ch1", Type: DEVICEATTEST01, Status: StatusPending},
+				}}, nil
+			},
+		}}, "", false},
+		{"fail missing fingerprint", fields{[]string{"az1"}}, args{ctx, &MockDB{
+			MockGetAuthorization: func(ctx context.Context, id string) (*Authorization, error) {
+				return &Authorization{ID: id, Status: StatusValid, Challenges: []*Challenge{
+					{ID: "ch1", Type: DEVICEATTEST01, Status: StatusValid},
+				}}, nil
+			},
+		}}, "", true},
 		{"fail", fields{[]string{"az1", "az2"}}, args{ctx, &MockDB{
 			MockGetAuthorization: func(ctx context.Context, id string) (*Authorization, error) {
 				return nil, errors.New("force")
