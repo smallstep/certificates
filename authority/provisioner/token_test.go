@@ -8,10 +8,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/go-jose/go-jose/v3"
-	"github.com/go-jose/go-jose/v3/jwt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"go.step.sm/crypto/jose"
 )
 
 // signedTestToken returns a compact JWS and the key that signed it.
@@ -22,26 +22,31 @@ func signedTestToken(t *testing.T) (string, *rsa.PrivateKey) {
 	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.RS256, Key: key},
 		new(jose.SignerOptions).WithType("JWT"))
 	require.NoError(t, err)
-	token, err := jwt.Signed(signer).Claims(map[string]any{"sub": "instance-1"}).CompactSerialize()
+	token, err := jose.Signed(signer).Claims(map[string]any{"sub": "instance-1"}).Serialize()
 	require.NoError(t, err)
 	return token, key
 }
 
+type spellingTestCase struct {
+	Token      string
+	ShouldFail bool
+}
+
 // equivalentSpellings returns alternative encodings of token that the JOSE
 // parser accepts and verifies as the very same signed token.
-func equivalentSpellings(t *testing.T, token string) map[string]string {
+func equivalentSpellings(t *testing.T, token string) map[string]spellingTestCase {
 	t.Helper()
 	parts := strings.Split(token, ".")
 	require.Len(t, parts, 3)
 	header, payload, signature := parts[0], parts[1], parts[2]
 
-	spellings := map[string]string{
-		"leading whitespace":  "\t" + token,
-		"trailing whitespace": token + "\n",
-		"embedded whitespace": header + ".\n" + payload + ". " + signature,
-		"padded header":       header + "=." + payload + "." + signature,
-		"padded payload":      header + "." + payload + "==." + signature,
-		"padded signature":    header + "." + payload + "." + signature + "=",
+	spellings := map[string]spellingTestCase{
+		"leading whitespace":  {"\t" + token, false},
+		"trailing whitespace": {token + "\n", false},
+		"embedded whitespace": {header + ".\n" + payload + ". " + signature, false},
+		"padded header":       {header + "=." + payload + "." + signature, true},
+		"padded payload":      {header + "." + payload + "==." + signature, true},
+		"padded signature":    {header + "." + payload + "." + signature + "=", true},
 	}
 
 	// The final base64url character of each segment carries unused bits that
@@ -55,7 +60,10 @@ func equivalentSpellings(t *testing.T, token string) map[string]string {
 			continue
 		}
 		if b, err := base64.RawURLEncoding.DecodeString(candidate); err == nil && bytes.Equal(b, decoded) {
-			spellings["non-canonical trailing bits"] = header + "." + payload + "." + candidate
+			spellings["non-canonical trailing bits"] = spellingTestCase{
+				Token:      header + "." + payload + "." + candidate,
+				ShouldFail: false,
+			}
 			break
 		}
 	}
@@ -75,14 +83,18 @@ func TestTokenID(t *testing.T) {
 			// The alternative spelling must really be a different string that
 			// still verifies against the same key, otherwise the test proves
 			// nothing.
-			require.NotEqual(t, token, spelling)
-			parsed, err := jwt.ParseSigned(spelling)
+			require.NotEqual(t, token, spelling.Token)
+			parsed, err := jose.ParseSigned(spelling.Token)
+			if spelling.ShouldFail {
+				require.Error(t, err, "spelling %q should fail", name)
+				return
+			}
 			require.NoError(t, err)
 			var claims map[string]any
 			require.NoError(t, parsed.Claims(key.Public(), &claims))
 			require.Equal(t, "instance-1", claims["sub"])
 
-			got, err := TokenID(spelling)
+			got, err := TokenID(spelling.Token)
 			require.NoError(t, err)
 			assert.Equal(t, want, got, "equivalent token spelling must not yield a new reuse key")
 		})
@@ -120,7 +132,12 @@ func assertStableTokenID(t *testing.T, p Interface, token string) {
 	require.NotEmpty(t, want)
 
 	for spelling, alt := range equivalentSpellings(t, token) {
-		got, err := p.GetTokenID(alt)
+		got, err := p.GetTokenID(alt.Token)
+		if alt.ShouldFail {
+			require.Error(t, err, "spelling %q should fail", spelling)
+			continue
+		}
+
 		require.NoError(t, err, "spelling %q must still be accepted", spelling)
 		assert.Equal(t, want, got, "spelling %q must not yield a new reuse key", spelling)
 	}
