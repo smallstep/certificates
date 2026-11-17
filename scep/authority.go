@@ -207,7 +207,14 @@ func (a *Authority) DecryptPKIEnvelope(ctx context.Context, msg *PKIMessage) err
 
 	p7c, err := pkcs7.Parse(msg.P7.Content)
 	if err != nil {
-		return fmt.Errorf("error parsing pkcs7 content: %w", err)
+		return fmt.Errorf("failed parsing pkcs7 content: %w", err)
+	}
+
+	// return early on unexpected message types
+	switch msg.MessageType {
+	case smallscep.PKCSReq, smallscep.RenewalReq:
+	default:
+		return fmt.Errorf("invalid message type: %s", msg.MessageType)
 	}
 
 	data, err := decrypt(p7c, cert, decrypter)
@@ -217,29 +224,26 @@ func (a *Authority) DecryptPKIEnvelope(ctx context.Context, msg *PKIMessage) err
 
 	msg.pkiEnvelope = data
 
-	switch msg.MessageType {
-	case smallscep.PKCSReq, smallscep.RenewalReq:
-		csr, err := x509.ParseCertificateRequest(msg.pkiEnvelope)
-		if err != nil {
-			return &pkcs7ProcessingError{cause: fmt.Errorf("parse CSR from pkiEnvelope: %w", err)}
-		}
-		if err := csr.CheckSignature(); err != nil {
-			return fmt.Errorf("invalid CSR signature: %w", err)
-		}
-		// extract the challenge password
-		cp, err := smallscepx509util.ParseChallengePassword(msg.pkiEnvelope)
-		if err != nil {
-			return fmt.Errorf("parse challenge password in pkiEnvelope: %w", err)
-		}
-		msg.CSRReqMessage = &smallscep.CSRReqMessage{
-			RawDecrypted:      msg.pkiEnvelope,
-			CSR:               csr,
-			ChallengePassword: cp,
-		}
-		return nil
-	default:
-		return fmt.Errorf("invalid message type: %s", msg.MessageType)
+	csr, err := x509.ParseCertificateRequest(msg.pkiEnvelope)
+	if err != nil {
+		return &pkcs7ProcessingError{cause: fmt.Errorf("parse CSR from pkiEnvelope: %w", err)}
 	}
+	if err := csr.CheckSignature(); err != nil {
+		return &pkcs7ProcessingError{cause: fmt.Errorf("invalid CSR signature: %w", err)}
+	}
+
+	// extract the challenge password
+	cp, err := smallscepx509util.ParseChallengePassword(msg.pkiEnvelope)
+	if err != nil {
+		return &pkcs7ProcessingError{cause: fmt.Errorf("parse challenge password in pkiEnvelope: %w", err)}
+	}
+	msg.CSRReqMessage = &smallscep.CSRReqMessage{
+		RawDecrypted:      msg.pkiEnvelope,
+		CSR:               csr,
+		ChallengePassword: cp,
+	}
+
+	return nil
 }
 
 var errDecryption = errors.New("decryption error")
