@@ -860,6 +860,271 @@ func TestOrder_Finalize(t *testing.T) {
 				err: NewError(ErrorUnauthorizedType, "order oID csr does not match the attested key"),
 			}
 		},
+		"fail/csr-fingerprint-db": func(t *testing.T) test {
+			now := clock.Now()
+			o := &Order{
+				ID:               "oID",
+				AccountID:        "accID",
+				Status:           StatusReady,
+				ExpiresAt:        now.Add(5 * time.Minute),
+				AuthorizationIDs: []string{"a", "b"},
+				Identifiers: []Identifier{
+					{Type: "permanent-identifier", Value: "a-permanent-identifier"},
+				},
+			}
+
+			signer := mustSigner("EC", "P-256", 0)
+
+			csr := &x509.CertificateRequest{
+				Subject: pkix.Name{
+					CommonName: "a-permanent-identifier",
+				},
+				PublicKey: signer.Public(),
+				ExtraExtensions: []pkix.Extension{
+					{
+						Id:    asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 7, 8, 3},
+						Value: []byte("a-permanent-identifier"),
+					},
+				},
+			}
+
+			return test{
+				o:   o,
+				csr: csr,
+				db: &MockFingerprintDB{
+					MockDB: MockDB{
+						MockGetAuthorization: func(ctx context.Context, id string) (*Authorization, error) {
+							assert.FatalError(t, errors.Errorf("unexpected authorization %s", id))
+							return nil, errors.New("force")
+						},
+					},
+					MockGetOrderFingerprint: func(ctx context.Context, got *Order) (string, error) {
+						assert.Equals(t, got, o)
+						return "other-fingerprint", nil
+					},
+				},
+				err: NewError(ErrorUnauthorizedType, "order oID csr does not match the attested key"),
+			}
+		},
+		"fail/fingerprint-db-unauthorized": func(t *testing.T) test {
+			now := clock.Now()
+			o := &Order{
+				ID:               "oID",
+				AccountID:        "accID",
+				Status:           StatusReady,
+				ExpiresAt:        now.Add(5 * time.Minute),
+				AuthorizationIDs: []string{"a", "b"},
+				Identifiers: []Identifier{
+					{Type: "permanent-identifier", Value: "a-permanent-identifier"},
+				},
+			}
+
+			signer := mustSigner("EC", "P-256", 0)
+
+			csr := &x509.CertificateRequest{
+				Subject: pkix.Name{
+					CommonName: "a-permanent-identifier",
+				},
+				PublicKey: signer.Public(),
+			}
+
+			return test{
+				o:   o,
+				csr: csr,
+				db: &MockFingerprintDB{
+					MockGetOrderFingerprint: func(ctx context.Context, got *Order) (string, error) {
+						return "", NewError(ErrorUnauthorizedType, "order %s is missing the attested key fingerprint", got.ID)
+					},
+				},
+				// The error keeps its type and detail, only the internal
+				// error is wrapped with the order.
+				err: WrapErrorISE(
+					NewError(ErrorUnauthorizedType, "order oID is missing the attested key fingerprint"),
+					"error getting fingerprint for order %q", "oID",
+				),
+			}
+		},
+		"ok/permanent-identifier-fingerprint-db": func(t *testing.T) test {
+			now := clock.Now()
+			o := &Order{
+				ID:               "oID",
+				AccountID:        "accID",
+				Status:           StatusReady,
+				ExpiresAt:        now.Add(5 * time.Minute),
+				AuthorizationIDs: []string{"a", "b"},
+				Identifiers: []Identifier{
+					{Type: "permanent-identifier", Value: "a-permanent-identifier"},
+				},
+			}
+
+			signer := mustSigner("EC", "P-256", 0)
+			fingerprint, err := keyutil.Fingerprint(signer.Public())
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			csr := &x509.CertificateRequest{
+				Subject: pkix.Name{
+					CommonName: "a-permanent-identifier",
+				},
+				PublicKey: signer.Public(),
+				ExtraExtensions: []pkix.Extension{
+					{
+						Id:    asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 7, 8, 3},
+						Value: []byte("a-permanent-identifier"),
+					},
+				},
+			}
+
+			leaf := &x509.Certificate{
+				Subject:   pkix.Name{CommonName: "a-permanent-identifier"},
+				PublicKey: signer.Public(),
+				ExtraExtensions: []pkix.Extension{
+					{
+						Id:    asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 7, 8, 3},
+						Value: []byte("a-permanent-identifier"),
+					},
+				},
+			}
+			inter := &x509.Certificate{Subject: pkix.Name{CommonName: "inter"}}
+			root := &x509.Certificate{Subject: pkix.Name{CommonName: "root"}}
+
+			return test{
+				o:   o,
+				csr: csr,
+				prov: &MockProvisioner{
+					MauthorizeSign: func(ctx context.Context, token string) ([]provisioner.SignOption, error) {
+						assert.Equals(t, token, "")
+						return nil, nil
+					},
+					MgetOptions: func() *provisioner.Options {
+						return nil
+					},
+				},
+				ca: &mockSignAuth{
+					signWithContext: func(_ context.Context, _csr *x509.CertificateRequest, signOpts provisioner.SignOptions, extraOpts ...provisioner.SignOption) ([]*x509.Certificate, error) {
+						assert.Equals(t, _csr, csr)
+						return []*x509.Certificate{leaf, inter, root}, nil
+					},
+				},
+				db: &MockFingerprintDB{
+					MockDB: MockDB{
+						MockGetAuthorization: func(ctx context.Context, id string) (*Authorization, error) {
+							assert.FatalError(t, errors.Errorf("unexpected authorization %s", id))
+							return nil, errors.New("force")
+						},
+						MockCreateCertificate: func(ctx context.Context, cert *Certificate) error {
+							cert.ID = "certID"
+							assert.Equals(t, cert.AccountID, o.AccountID)
+							assert.Equals(t, cert.OrderID, o.ID)
+							assert.Equals(t, cert.Leaf, leaf)
+							assert.Equals(t, cert.Intermediates, []*x509.Certificate{inter, root})
+							return nil
+						},
+						MockUpdateOrder: func(ctx context.Context, updo *Order) error {
+							assert.Equals(t, updo.CertificateID, "certID")
+							assert.Equals(t, updo.Status, StatusValid)
+							assert.Equals(t, updo.ID, o.ID)
+							return nil
+						},
+					},
+					MockGetOrderFingerprint: func(ctx context.Context, got *Order) (string, error) {
+						assert.Equals(t, got, o)
+						return fingerprint, nil
+					},
+				},
+			}
+		},
+		"ok/permanent-identifier-fingerprint-db-empty": func(t *testing.T) test {
+			now := clock.Now()
+			o := &Order{
+				ID:               "oID",
+				AccountID:        "accID",
+				Status:           StatusReady,
+				ExpiresAt:        now.Add(5 * time.Minute),
+				AuthorizationIDs: []string{"a", "b"},
+				Identifiers: []Identifier{
+					{Type: "permanent-identifier", Value: "a-permanent-identifier"},
+				},
+			}
+
+			signer := mustSigner("EC", "P-256", 0)
+
+			csr := &x509.CertificateRequest{
+				Subject: pkix.Name{
+					CommonName: "a-permanent-identifier",
+				},
+				PublicKey: signer.Public(),
+				ExtraExtensions: []pkix.Extension{
+					{
+						Id:    asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 7, 8, 3},
+						Value: []byte("a-permanent-identifier"),
+					},
+				},
+			}
+
+			leaf := &x509.Certificate{
+				Subject:   pkix.Name{CommonName: "a-permanent-identifier"},
+				PublicKey: signer.Public(),
+				ExtraExtensions: []pkix.Extension{
+					{
+						Id:    asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 7, 8, 3},
+						Value: []byte("a-permanent-identifier"),
+					},
+				},
+			}
+			inter := &x509.Certificate{Subject: pkix.Name{CommonName: "inter"}}
+			root := &x509.Certificate{Subject: pkix.Name{CommonName: "root"}}
+
+			return test{
+				o:   o,
+				csr: csr,
+				prov: &MockProvisioner{
+					MauthorizeSign: func(ctx context.Context, token string) ([]provisioner.SignOption, error) {
+						assert.Equals(t, token, "")
+						return nil, nil
+					},
+					MgetOptions: func() *provisioner.Options {
+						return nil
+					},
+				},
+				ca: &mockSignAuth{
+					signWithContext: func(_ context.Context, _csr *x509.CertificateRequest, signOpts provisioner.SignOptions, extraOpts ...provisioner.SignOption) ([]*x509.Certificate, error) {
+						assert.Equals(t, _csr, csr)
+						return []*x509.Certificate{leaf, inter, root}, nil
+					},
+				},
+				// With a FingerprintDB the authorizations are not read, so an
+				// empty fingerprint issues the certificate even if the order
+				// was authorized with a device-attest-01 challenge.
+				db: &MockFingerprintDB{
+					MockDB: MockDB{
+						MockGetAuthorization: func(ctx context.Context, id string) (*Authorization, error) {
+							assert.FatalError(t, errors.Errorf("unexpected authorization %s", id))
+							return nil, errors.New("force")
+						},
+						MockCreateCertificate: func(ctx context.Context, cert *Certificate) error {
+							cert.ID = "certID"
+							assert.Equals(t, cert.AccountID, o.AccountID)
+							assert.Equals(t, cert.OrderID, o.ID)
+							assert.Equals(t, cert.Leaf, leaf)
+							assert.Equals(t, cert.Intermediates, []*x509.Certificate{inter, root})
+							return nil
+						},
+						MockUpdateOrder: func(ctx context.Context, updo *Order) error {
+							assert.Equals(t, updo.CertificateID, "certID")
+							assert.Equals(t, updo.Status, StatusValid)
+							assert.Equals(t, updo.ID, o.ID)
+							return nil
+						},
+					},
+					MockGetOrderFingerprint: func(ctx context.Context, got *Order) (string, error) {
+						assert.Equals(t, got, o)
+						return "", nil
+					},
+				},
+			}
+		},
 		"ok/permanent-identifier": func(t *testing.T) test {
 			now := clock.Now()
 			o := &Order{
@@ -2590,6 +2855,20 @@ func TestOrder_sans(t *testing.T) {
 	}
 }
 
+// MockFingerprintDB is a MockDB that also implements the FingerprintDB
+// interface.
+type MockFingerprintDB struct {
+	MockDB
+	MockGetOrderFingerprint func(ctx context.Context, o *Order) (string, error)
+}
+
+func (m *MockFingerprintDB) GetOrderFingerprint(ctx context.Context, o *Order) (string, error) {
+	if m.MockGetOrderFingerprint != nil {
+		return m.MockGetOrderFingerprint(ctx, o)
+	}
+	return "", m.MockError
+}
+
 func TestOrder_getAuthorizationFingerprint(t *testing.T) {
 	ctx := context.Background()
 	type fields struct {
@@ -2605,12 +2884,16 @@ func TestOrder_getAuthorizationFingerprint(t *testing.T) {
 		args    args
 		want    string
 		wantErr bool
+		// wantErrType is the ACME error type expected on the tests that fail.
+		// The errors returned by a FingerprintDB must keep their type if they
+		// are ACME errors, and must be internal server errors otherwise.
+		wantErrType string
 	}{
 		{"ok", fields{[]string{"az1", "az2"}}, args{ctx, &MockDB{
 			MockGetAuthorization: func(ctx context.Context, id string) (*Authorization, error) {
 				return &Authorization{ID: id, Status: StatusValid}, nil
 			},
-		}}, "", false},
+		}}, "", false, ""},
 		{"ok fingerprint", fields{[]string{"az1", "az2"}}, args{ctx, &MockDB{
 			MockGetAuthorization: func(ctx context.Context, id string) (*Authorization, error) {
 				if id == "az1" {
@@ -2618,36 +2901,77 @@ func TestOrder_getAuthorizationFingerprint(t *testing.T) {
 				}
 				return &Authorization{ID: id, Fingerprint: "fingerprint", Status: StatusValid}, nil
 			},
-		}}, "fingerprint", false},
+		}}, "fingerprint", false, ""},
+		{"ok fingerprint db", fields{[]string{"az1", "az2"}}, args{ctx, &MockFingerprintDB{
+			MockDB: MockDB{
+				MockGetAuthorization: func(ctx context.Context, id string) (*Authorization, error) {
+					t.Errorf("unexpected call to GetAuthorization(%q)", id)
+					return nil, errors.New("force")
+				},
+			},
+			MockGetOrderFingerprint: func(ctx context.Context, o *Order) (string, error) {
+				return "fingerprint", nil
+			},
+		}}, "fingerprint", false, ""},
+		{"ok fingerprint db empty", fields{[]string{"az1"}}, args{ctx, &MockFingerprintDB{
+			MockDB: MockDB{
+				MockGetAuthorization: func(ctx context.Context, id string) (*Authorization, error) {
+					t.Errorf("unexpected call to GetAuthorization(%q)", id)
+					return nil, errors.New("force")
+				},
+			},
+			MockGetOrderFingerprint: func(ctx context.Context, o *Order) (string, error) {
+				return "", nil
+			},
+		}}, "", false, ""},
 		{"ok pending device-attest-01", fields{[]string{"az1"}}, args{ctx, &MockDB{
 			MockGetAuthorization: func(ctx context.Context, id string) (*Authorization, error) {
 				return &Authorization{ID: id, Status: StatusPending, Challenges: []*Challenge{
 					{ID: "ch1", Type: DEVICEATTEST01, Status: StatusPending},
 				}}, nil
 			},
-		}}, "", false},
+		}}, "", false, ""},
 		{"fail missing fingerprint", fields{[]string{"az1"}}, args{ctx, &MockDB{
 			MockGetAuthorization: func(ctx context.Context, id string) (*Authorization, error) {
 				return &Authorization{ID: id, Status: StatusValid, Challenges: []*Challenge{
 					{ID: "ch1", Type: DEVICEATTEST01, Status: StatusValid},
 				}}, nil
 			},
-		}}, "", true},
+		}}, "", true, "urn:ietf:params:acme:error:unauthorized"},
 		{"fail", fields{[]string{"az1", "az2"}}, args{ctx, &MockDB{
 			MockGetAuthorization: func(ctx context.Context, id string) (*Authorization, error) {
 				return nil, errors.New("force")
 			},
-		}}, "", true},
+		}}, "", true, "urn:ietf:params:acme:error:serverInternal"},
+		{"fail fingerprint db", fields{[]string{"az1"}}, args{ctx, &MockFingerprintDB{
+			MockGetOrderFingerprint: func(ctx context.Context, o *Order) (string, error) {
+				return "", errors.New("force")
+			},
+		}}, "", true, "urn:ietf:params:acme:error:serverInternal"},
+		{"fail fingerprint db unauthorized", fields{[]string{"az1"}}, args{ctx, &MockFingerprintDB{
+			MockGetOrderFingerprint: func(ctx context.Context, o *Order) (string, error) {
+				return "", NewError(ErrorUnauthorizedType, "order %s is missing the attested key fingerprint", o.ID)
+			},
+		}}, "", true, "urn:ietf:params:acme:error:unauthorized"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			o := &Order{
+				ID:               "oID",
 				AuthorizationIDs: tt.fields.AuthorizationIDs,
 			}
 			got, err := o.getAuthorizationFingerprint(tt.args.ctx, tt.args.db)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("Order.getAuthorizationFingerprint() error = %v, wantErr %v", err, tt.wantErr)
 				return
+			}
+			if err != nil {
+				var ae *Error
+				if !errors.As(err, &ae) {
+					t.Errorf("Order.getAuthorizationFingerprint() error = %T, want *Error", err)
+				} else if ae.Type != tt.wantErrType {
+					t.Errorf("Order.getAuthorizationFingerprint() error type = %v, want %v", ae.Type, tt.wantErrType)
+				}
 			}
 			if got != tt.want {
 				t.Errorf("Order.getAuthorizationFingerprint() = %v, want %v", got, tt.want)
