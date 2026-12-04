@@ -269,7 +269,18 @@ func (a *Authority) SignCSR(ctx context.Context, csr *x509.CertificateRequest, m
 	if len(sans) == 0 {
 		sans = append(sans, csr.Subject.CommonName)
 	}
-	data := x509util.CreateTemplateData(csr.Subject.CommonName, sans)
+	// Go's CSR parser drops otherName SANs, so the UPNs an MDM asks for (for
+	// example Intune's {{UserPrincipalName}}) are read from the raw extension
+	// and added here; otherwise templates using .SANs never see them.
+	templateSANs := x509util.CreateSANs(sans)
+	for _, upn := range userPrincipalNames(csr) {
+		templateSANs = append(templateSANs, x509util.SubjectAlternativeName{
+			Type:  x509util.UserPrincipalNameType,
+			Value: upn,
+		})
+	}
+	data := x509util.CreateTemplateData(csr.Subject.CommonName, nil)
+	data.SetSubjectAlternativeNames(templateSANs...)
 	data.SetCertificateRequest(csr)
 	data.SetSubject(x509util.Subject{
 		Country:            csr.Subject.Country,
