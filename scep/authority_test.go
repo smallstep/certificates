@@ -192,6 +192,9 @@ func TestAuthority_SignCSR(t *testing.T) {
 	csr, err := x509util.CreateCertificateRequest("jane@example.com", []string{"urn:uuid:81d19787-cfe8-4a04-82b2-8827f3727235"}, signer)
 	require.NoError(t, err)
 
+	// The UPN is an otherName SAN, which Go's CSR parser does not expose.
+	upnCSR := csrWithSANs(t, emailGN("john@example.com"), upnGN(t, "john@corp.example.com"))
+
 	type args struct {
 		ctx         context.Context
 		csr         *x509.CertificateRequest
@@ -237,6 +240,20 @@ func TestAuthority_SignCSR(t *testing.T) {
 			assert.Equal(t, "jane@example.com", cert.Subject.CommonName)
 			assert.Nil(t, cert.EmailAddresses)
 			assert.Equal(t, []*url.URL{{Scheme: "urn", Opaque: "uuid:81d19787-cfe8-4a04-82b2-8827f3727235"}}, cert.URIs)
+		}, assert.NoError},
+		{"ok with UPN", a1, args{ctx, upnCSR, &PKIMessage{
+			CSRReqMessage: &scep.CSRReqMessage{CSR: upnCSR},
+			P7: &pkcs7.PKCS7{
+				Certificates: []*x509.Certificate{ca.Intermediate},
+			},
+		}, []provisioner.SignCSROption{}}, func(t *testing.T, p *PKIMessage) {
+			require.NotNil(t, p.CertRepMessage)
+			cert, err := x509.ParseCertificate(p.Certificate.Raw)
+			require.NoError(t, err)
+			assert.Equal(t, "test-device", cert.Subject.CommonName)
+			assert.Equal(t, []string{"john@example.com"}, cert.EmailAddresses)
+			// The requested UPN reaches the certificate through .SANs.
+			assert.Equal(t, []string{"john@corp.example.com"}, userPrincipalNames(&x509.CertificateRequest{Extensions: cert.Extensions}))
 		}, assert.NoError},
 	}
 	for _, tt := range tests {
