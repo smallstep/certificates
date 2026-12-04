@@ -45,6 +45,33 @@ func generateRecipients(t *testing.T) []*x509.Certificate {
 	return []*x509.Certificate{cert}
 }
 
+// csrWithUPN returns a CSR with an email and a UserPrincipalName SAN.
+func csrWithUPN(t *testing.T, email, upn string) *x509.CertificateRequest {
+	t.Helper()
+	signer, err := keyutil.GenerateDefaultSigner()
+	require.NoError(t, err)
+	csr, err := (&x509util.CertificateRequest{
+		Subject:        x509util.Subject{CommonName: "test-device"},
+		EmailAddresses: []string{email},
+		SANs:           []x509util.SubjectAlternativeName{{Type: x509util.UserPrincipalNameType, Value: upn}},
+		Signer:         signer,
+	}).GetCertificateRequest()
+	require.NoError(t, err)
+	return csr
+}
+
+// certUPNs returns the UserPrincipalName SANs in the certificate.
+func certUPNs(t *testing.T, cert *x509.Certificate) []string {
+	t.Helper()
+	var upns []string
+	for _, san := range x509util.NewCertificateRequestFromX509(&x509.CertificateRequest{Extensions: cert.Extensions}).SANs {
+		if san.Type == x509util.UserPrincipalNameType {
+			upns = append(upns, san.Value)
+		}
+	}
+	return upns
+}
+
 func TestAuthority_encrypt(t *testing.T) {
 	t.Parallel()
 	a := &Authority{}
@@ -192,8 +219,34 @@ func TestAuthority_SignCSR(t *testing.T) {
 	csr, err := x509util.CreateCertificateRequest("jane@example.com", []string{"urn:uuid:81d19787-cfe8-4a04-82b2-8827f3727235"}, signer)
 	require.NoError(t, err)
 
+	// A template that opts in to the requested UPNs, which are only available
+	// as .Insecure.CR.SANs.
+	a2, err := New(&signAuthority{
+		ca: ca,
+		template: `{
+	"subject": {{ toJson .Subject }},
+	"sans": {{ toJson (concat .SANs .Insecure.CR.SANs) }},
+	"keyUsage": ["digitalSignature"],
+	"extKeyUsage": ["clientAuth"]
+}`,
+	}, Options{
+		Roots:                []*x509.Certificate{ca.Root},
+		Intermediates:        []*x509.Certificate{ca.Intermediate},
+		SignerCert:           ca.Intermediate,
+		Signer:               ca.Signer,
+		Decrypter:            ca.Signer.(*rsa.PrivateKey),
+		DecrypterCert:        ca.Intermediate,
+		SCEPProvisionerNames: []string{"scep"},
+	})
+	require.NoError(t, err)
+
+	p2, err := a2.LoadProvisionerByName("scep")
+	require.NoError(t, err)
+
+	ctx2 := NewProvisionerContext(context.Background(), p2.(*provisioner.SCEP))
+
 	// The UPN is an otherName SAN, which Go's CSR parser does not expose.
-	upnCSR := csrWithSANs(t, emailGN("john@example.com"), upnGN(t, "john@corp.example.com"))
+	upnCSR := csrWithUPN(t, "john@example.com", "john@corp.example.com")
 
 	type args struct {
 		ctx         context.Context
@@ -241,7 +294,7 @@ func TestAuthority_SignCSR(t *testing.T) {
 			assert.Nil(t, cert.EmailAddresses)
 			assert.Equal(t, []*url.URL{{Scheme: "urn", Opaque: "uuid:81d19787-cfe8-4a04-82b2-8827f3727235"}}, cert.URIs)
 		}, assert.NoError},
-		{"ok with UPN", a1, args{ctx, upnCSR, &PKIMessage{
+		{"ok UPN not in .SANs", a1, args{ctx, upnCSR, &PKIMessage{
 			CSRReqMessage: &scep.CSRReqMessage{CSR: upnCSR},
 			P7: &pkcs7.PKCS7{
 				Certificates: []*x509.Certificate{ca.Intermediate},
@@ -252,8 +305,22 @@ func TestAuthority_SignCSR(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, "test-device", cert.Subject.CommonName)
 			assert.Equal(t, []string{"john@example.com"}, cert.EmailAddresses)
-			// The requested UPN reaches the certificate through .SANs.
-			assert.Equal(t, []string{"john@corp.example.com"}, userPrincipalNames(&x509.CertificateRequest{Extensions: cert.Extensions}))
+			// The requested UPN is not verified, so it is only issued when
+			// the template opts in.
+			assert.Empty(t, certUPNs(t, cert))
+		}, assert.NoError},
+		{"ok UPN with template opt-in", a2, args{ctx2, upnCSR, &PKIMessage{
+			CSRReqMessage: &scep.CSRReqMessage{CSR: upnCSR},
+			P7: &pkcs7.PKCS7{
+				Certificates: []*x509.Certificate{ca.Intermediate},
+			},
+		}, []provisioner.SignCSROption{}}, func(t *testing.T, p *PKIMessage) {
+			require.NotNil(t, p.CertRepMessage)
+			cert, err := x509.ParseCertificate(p.Certificate.Raw)
+			require.NoError(t, err)
+			assert.Equal(t, "test-device", cert.Subject.CommonName)
+			assert.Equal(t, []string{"john@example.com"}, cert.EmailAddresses)
+			assert.Equal(t, []string{"john@corp.example.com"}, certUPNs(t, cert))
 		}, assert.NoError},
 	}
 	for _, tt := range tests {
