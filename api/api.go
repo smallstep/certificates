@@ -8,6 +8,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/asn1"
 	"encoding/base64"
@@ -540,8 +541,9 @@ type stepProvisioner struct {
 
 func logOtt(w http.ResponseWriter, token string) {
 	if rl, ok := w.(logging.ResponseLogger); ok {
+		// Log the token's SHA-256, never the token: it is a bearer credential.
 		rl.WithFields(map[string]any{
-			"ott": token,
+			"ott_sha256": fmt.Sprintf("%x", sha256.Sum256([]byte(token))),
 		})
 	}
 }
