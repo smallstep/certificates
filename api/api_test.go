@@ -1679,6 +1679,21 @@ func TestLogSSHCertificate(t *testing.T) {
 	assert.Equal(t, "SHA256:RvkDPGwl/G9d7LUFm1kmWhvOD9I/moPq4yxcb0STwr0 (ECDSA-CERT)", fields["public-key"])
 }
 
+func TestLogOtt(t *testing.T) {
+	token := "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.c2lnbmF0dXJl"
+
+	w := httptest.NewRecorder()
+	rl := logging.NewResponseLogger(w)
+	logOtt(rl, token)
+
+	fields := rl.Fields()
+	assert.Equal(t, "66f9a4fac595c9ad6d6f660270e5ea8acdc536739a55aae0bdcd887f8a7cd309", fields["ott_sha256"])
+	assert.NotContains(t, fields, "ott")
+	for k, v := range fields {
+		assert.NotContains(t, fmt.Sprint(v), token, "field %q holds the token", k)
+	}
+}
+
 func TestIntermediates(t *testing.T) {
 	ca, err := minica.New()
 	require.NoError(t, err)
