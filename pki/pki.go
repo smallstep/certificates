@@ -190,6 +190,7 @@ type options struct {
 	intermediateKeyURI string
 	hostKeyURI         string
 	userKeyURI         string
+	signatureAlgorithm kmsapi.SignatureAlgorithm
 }
 
 // Option is the type of a configuration option on the pki constructor.
@@ -291,6 +292,15 @@ func WithKMS(name string) Option {
 	}
 }
 
+// WithSignatureAlgorithm sets the signature algorithm used to create the root,
+// intermediate, and SSH signing keys. It defaults to ECDSA with P-384 and
+// SHA-384.
+func WithSignatureAlgorithm(alg kmsapi.SignatureAlgorithm) Option {
+	return func(p *PKI) {
+		p.options.signatureAlgorithm = alg
+	}
+}
+
 // WithKeyURIs defines the key uris for X.509 and SSH keys.
 func WithKeyURIs(rootKey, intermediateKey, hostKey, userKey string) Option {
 	return func(p *PKI) {
@@ -359,7 +369,8 @@ func New(o apiv1.Options, opts ...Option) (*PKI, error) {
 		caCreator:  caCreator,
 		keyManager: o.KeyManager,
 		options: &options{
-			provisioner: "step-cli",
+			provisioner:        "step-cli",
+			signatureAlgorithm: kmsapi.ECDSAWithSHA384,
 		},
 	}
 	for _, fn := range opts {
@@ -523,7 +534,7 @@ func (p *PKI) GenerateRootCertificate(name, org, resource string, pass []byte) (
 		Lifetime: 10 * 365 * 24 * time.Hour,
 		CreateKey: &apiv1.CreateKeyRequest{
 			Name:               p.RootKey[0],
-			SignatureAlgorithm: kmsapi.UnspecifiedSignAlgorithm,
+			SignatureAlgorithm: p.options.signatureAlgorithm,
 		},
 		Template: &x509.Certificate{
 			Subject: pkix.Name{
@@ -584,7 +595,7 @@ func (p *PKI) GenerateIntermediateCertificate(name, org, resource string, parent
 		Lifetime: 10 * 365 * 24 * time.Hour,
 		CreateKey: &apiv1.CreateKeyRequest{
 			Name:               p.IntermediateKey,
-			SignatureAlgorithm: kmsapi.UnspecifiedSignAlgorithm,
+			SignatureAlgorithm: p.options.signatureAlgorithm,
 		},
 		Template: &x509.Certificate{
 			Subject: pkix.Name{
@@ -665,15 +676,15 @@ func (p *PKI) GenerateSSHSigningKeys(password []byte) error {
 	// Enable SSH
 	p.options.enableSSH = true // TODO(hs): change this function to not mutate configuration state
 
-	// Create SSH key used to sign host certificates. Using
-	// kmsapi.UnspecifiedSignAlgorithm will default to the default algorithm.
+	// Create SSH key used to sign host certificates using the configured
+	// signature algorithm.
 	name := p.Ssh.HostKey
 	if uri := p.options.hostKeyURI; uri != "" {
 		name = uri
 	}
 	resp, err := p.keyManager.CreateKey(&kmsapi.CreateKeyRequest{
 		Name:               name,
-		SignatureAlgorithm: kmsapi.UnspecifiedSignAlgorithm,
+		SignatureAlgorithm: p.options.signatureAlgorithm,
 	})
 	if err != nil {
 		return err
@@ -694,15 +705,15 @@ func (p *PKI) GenerateSSHSigningKeys(password []byte) error {
 		p.Ssh.HostKey = resp.Name
 	}
 
-	// Create SSH key used to sign user certificates. Using
-	// kmsapi.UnspecifiedSignAlgorithm will default to the default algorithm.
+	// Create SSH key used to sign user certificates using the configured
+	// signature algorithm.
 	name = p.Ssh.UserKey
 	if uri := p.options.userKeyURI; uri != "" {
 		name = uri
 	}
 	resp, err = p.keyManager.CreateKey(&kmsapi.CreateKeyRequest{
 		Name:               name,
-		SignatureAlgorithm: kmsapi.UnspecifiedSignAlgorithm,
+		SignatureAlgorithm: p.options.signatureAlgorithm,
 	})
 	if err != nil {
 		return err
