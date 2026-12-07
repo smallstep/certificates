@@ -887,8 +887,8 @@ func (a *Authority) GetTLSCertificate() (*tls.Certificate, error) {
 		return nil, errs.Wrap(http.StatusInternalServerError, err, "authority.GetTLSCertificate")
 	}
 
-	// Generate default key.
-	priv, err := keyutil.GenerateDefaultKey()
+	// Generate an EC P-384 key.
+	priv, err := keyutil.GenerateKey("EC", "P-384", 0)
 	if err != nil {
 		return fatal(err)
 	}
