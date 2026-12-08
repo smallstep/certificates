@@ -6,7 +6,7 @@ require (
 	cloud.google.com/go/longrunning v1.5.0
 	cloud.google.com/go/security v1.29.1
 	github.com/Masterminds/sprig/v3 v3.3.0
-	github.com/ccoveille/go-safecast/v2 v2.1.0
+	github.com/ccoveille/go-safecast/v2 v2.1.1
 	github.com/coreos/go-oidc/v3 v3.21.0
 	github.com/coreos/go-systemd/v22 v22.7.0
 	github.com/dgraph-io/badger v1.6.2
