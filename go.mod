@@ -39,7 +39,7 @@ require (
 	github.com/urfave/cli v1.22.17
 	go.step.sm/crypto v0.92.1
 	go.uber.org/mock v0.6.0
-	golang.org/x/crypto v0.59.0
+	golang.org/x/crypto v0.60.0
 	golang.org/x/net v0.63.0
 	golang.org/x/sync v0.25.0
 	google.golang.org/api v0.317.0
