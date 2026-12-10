@@ -3,6 +3,8 @@ package authority
 import (
 	"context"
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
@@ -463,6 +465,13 @@ func TestNewEmbedded_GetTLSCertificate(t *testing.T) {
 	assert.Equals(t, []string{"localhost"}, cert.Leaf.DNSNames)
 	assert.True(t, cert.Leaf.IPAddresses[0].Equal(net.ParseIP("127.0.0.1")))
 	assert.True(t, cert.Leaf.IPAddresses[1].Equal(net.ParseIP("::1")))
+
+	pub, ok := cert.Leaf.PublicKey.(*ecdsa.PublicKey)
+	assert.True(t, ok)
+	assert.Equals(t, elliptic.P384(), pub.Curve)
+	priv, ok := cert.PrivateKey.(*ecdsa.PrivateKey)
+	assert.True(t, ok)
+	assert.Equals(t, elliptic.P384(), priv.Curve)
 }
 
 func TestAuthority_CloseForReload(t *testing.T) {
