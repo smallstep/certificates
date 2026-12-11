@@ -63,13 +63,7 @@ func csrWithUPN(t *testing.T, email, upn string) *x509.CertificateRequest {
 // certUPNs returns the UserPrincipalName SANs in the certificate.
 func certUPNs(t *testing.T, cert *x509.Certificate) []string {
 	t.Helper()
-	var upns []string
-	for _, san := range x509util.NewCertificateRequestFromX509(&x509.CertificateRequest{Extensions: cert.Extensions}).SANs {
-		if san.Type == x509util.UserPrincipalNameType {
-			upns = append(upns, san.Value)
-		}
-	}
-	return upns
+	return x509util.NewCertificateRequestFromX509(&x509.CertificateRequest{Extensions: cert.Extensions}).UserPrincipalNames
 }
 
 func TestAuthority_encrypt(t *testing.T) {
@@ -220,12 +214,14 @@ func TestAuthority_SignCSR(t *testing.T) {
 	require.NoError(t, err)
 
 	// A template that opts in to the requested UPNs, which are only available
-	// as .Insecure.CR.SANs.
+	// as .Insecure.CR.UserPrincipalNames.
 	a2, err := New(&signAuthority{
 		ca: ca,
-		template: `{
+		template: `{{- $sans := .SANs }}
+{{- range .Insecure.CR.UserPrincipalNames }}{{ $sans = append $sans (dict "type" "userPrincipalName" "value" .) }}{{ end -}}
+{
 	"subject": {{ toJson .Subject }},
-	"sans": {{ toJson (concat .SANs .Insecure.CR.SANs) }},
+	"sans": {{ toJson $sans }},
 	"keyUsage": ["digitalSignature"],
 	"extKeyUsage": ["clientAuth"]
 }`,
