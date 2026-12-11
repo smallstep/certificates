@@ -1006,9 +1006,15 @@ type tpmAttestationData struct {
 type coseAlgorithmIdentifier int32
 
 const (
-	coseAlgES256 = coseAlgorithmIdentifier(-7)
-	coseAlgRS256 = coseAlgorithmIdentifier(-257)
-	coseAlgRS1   = coseAlgorithmIdentifier(-65535) // deprecated, but (still) often used in TPMs
+	coseAlgES256   = coseAlgorithmIdentifier(-7)
+	coseAlgES384   = coseAlgorithmIdentifier(-35)
+	coseAlgES512   = coseAlgorithmIdentifier(-36)
+	coseAlgRS256   = coseAlgorithmIdentifier(-257)
+	coseAlgEdDSA   = coseAlgorithmIdentifier(-8)
+	coseAlgMLDSA44 = coseAlgorithmIdentifier(-48)
+	coseAlgMLDSA65 = coseAlgorithmIdentifier(-49)
+	coseAlgMLDSA87 = coseAlgorithmIdentifier(-50)
+	coseAlgRS1     = coseAlgorithmIdentifier(-65535) // deprecated, but (still) often used in TPMs
 )
 
 func doTPMAttestationFormat(_ context.Context, prov Provisioner, ch *Challenge, jwk *jose.JSONWebKey, att *attestationObject) (*tpmAttestationData, error) {
@@ -1142,6 +1148,10 @@ func doTPMAttestationFormat(_ context.Context, prov Provisioner, ch *Challenge, 
 	switch coseAlgorithmIdentifier(algI32) {
 	case coseAlgRS256, coseAlgES256:
 		hash = crypto.SHA256
+	case coseAlgES384:
+		hash = crypto.SHA384
+	case coseAlgES512:
+		hash = crypto.SHA512
 	case coseAlgRS1:
 		hash = crypto.SHA1
 	default:
@@ -1173,11 +1183,13 @@ func doTPMAttestationFormat(_ context.Context, prov Provisioner, ch *Challenge, 
 	if err != nil {
 		return nil, WrapErrorISE(err, "failed creating key auth digest")
 	}
-	hashedKeyAuth := sha256.Sum256([]byte(keyAuth))
+	h := hash.New()
+	h.Write([]byte(keyAuth))
+	hashedKeyAuth := h.Sum(nil)
 
 	// verify the WebAuthn object contains the expect key authorization digest, which is carried
 	// within the encoded `certInfo` property of the attestation statement.
-	if subtle.ConstantTimeCompare(hashedKeyAuth[:], []byte(tpmCertInfo.ExtraData)) == 0 {
+	if subtle.ConstantTimeCompare(hashedKeyAuth, []byte(tpmCertInfo.ExtraData)) == 0 {
 		return nil, NewDetailedError(ErrorBadAttestationStatementType, "key authorization invalid")
 	}
 
@@ -1602,8 +1614,13 @@ func doAndroidKeyAttestationFormat(ctx context.Context, prov Provisioner, ch *Ch
 		return nil, NewDetailedError(ErrorBadAttestationStatementType, "no attestation certificate with OID 1.3.6.1.4.1.11129.2.1.17 found in the cert chain")
 	}
 
+	alg, ok := att.AttStatement["alg"].(int64)
+	if !ok {
+		return nil, NewDetailedError(ErrorBadAttestationStatementType, "invalid alg in attestation statement")
+	}
+
 	// Verify attestation statement sig
-	if err := validateAttestationSignature(attCert, keyAuth, sig); err != nil {
+	if err := validateAttestationSignature(attCert, keyAuth, sig, alg); err != nil {
 		return nil, err
 	}
 
@@ -1761,13 +1778,18 @@ func doStepAttestationFormat(_ context.Context, prov Provisioner, ch *Challenge,
 		return nil, NewDetailedError(ErrorBadAttestationStatementType, "sig is malformed")
 	}
 
+	alg, ok := att.AttStatement["alg"].(int64)
+	if !ok {
+		return nil, NewDetailedError(ErrorBadAttestationStatementType, "invalid alg in attestation statement")
+	}
+
 	keyAuth, err := KeyAuthorization(ch.Token, jwk)
 	if err != nil {
 		return nil, err
 	}
 
 	// Verify attestation statement sig
-	if err := validateAttestationSignature(leaf, keyAuth, sig); err != nil {
+	if err := validateAttestationSignature(leaf, keyAuth, sig, alg); err != nil {
 		return nil, err
 	}
 
@@ -1790,26 +1812,75 @@ func doStepAttestationFormat(_ context.Context, prov Provisioner, ch *Challenge,
 
 // validateAttestationSignature verifies that sig is a signature of the key
 // authorization made with the private key of the given attestation certificate.
-func validateAttestationSignature(cert *x509.Certificate, keyAuth string, sig []byte) error {
+func validateAttestationSignature(cert *x509.Certificate, keyAuth string, sig []byte, alg int64) error {
 	switch pub := cert.PublicKey.(type) {
 	case *ecdsa.PublicKey:
-		if pub.Curve != elliptic.P256() {
-			return NewDetailedError(ErrorBadAttestationStatementType, "unsupported elliptic curve %s", pub.Curve)
+		var (
+			hash      crypto.Hash
+			algorithm coseAlgorithmIdentifier
+		)
+		switch pub.Curve {
+		case elliptic.P256():
+			hash = crypto.SHA256
+			algorithm = coseAlgES256
+		case elliptic.P384():
+			hash = crypto.SHA384
+			algorithm = coseAlgES384
+		case elliptic.P521():
+			hash = crypto.SHA512
+			algorithm = coseAlgES512
+		default:
+			return NewDetailedError(ErrorBadAttestationStatementType, "unsupported elliptic curve %s", pub.Curve.Params().Name)
 		}
-		sum := sha256.Sum256([]byte(keyAuth))
-		if !ecdsa.VerifyASN1(pub, sum[:], sig) {
+
+		// The alg value must match the key's curve: ES256 for P-256, ES384 for
+		// P-384, and ES512 for P-521. WebAuthn Level 3 requires this pairing
+		// for credential public keys, and we apply the same rule to attestation
+		// keys. See https://www.w3.org/TR/webauthn-3/#sctn-alg-identifier
+		if alg != int64(algorithm) {
+			return NewDetailedError(ErrorBadAttestationStatementType, "alg %d does not match curve %s", alg, pub.Curve.Params().Name)
+		}
+
+		h := hash.New()
+		h.Write([]byte(keyAuth))
+		sum := h.Sum(nil)
+		if !ecdsa.VerifyASN1(pub, sum, sig) {
 			return NewDetailedError(ErrorBadAttestationStatementType, "failed validating signature")
 		}
 	case *rsa.PublicKey:
+		if alg != int64(coseAlgRS256) {
+			return NewDetailedError(ErrorBadAttestationStatementType, "unsupported alg %d for RSA keys", alg)
+		}
 		sum := sha256.Sum256([]byte(keyAuth))
 		if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, sum[:], sig); err != nil {
 			return NewDetailedError(ErrorBadAttestationStatementType, "failed validating signature")
 		}
 	case ed25519.PublicKey:
+		// The alg value must be EdDSA for Ed25519 keys. WebAuthn Level 3
+		// requires EdDSA keys to use the Ed25519 curve for credential public
+		// keys, and we apply the same rule to attestation keys. See
+		// https://www.w3.org/TR/webauthn-3/#sctn-alg-identifier
+		if alg != int64(coseAlgEdDSA) {
+			return NewDetailedError(ErrorBadAttestationStatementType, "alg %d does not match curve Ed25519", alg)
+		}
 		if !ed25519.Verify(pub, []byte(keyAuth), sig) {
 			return NewDetailedError(ErrorBadAttestationStatementType, "failed validating signature")
 		}
 	case *mldsa.PublicKey:
+		var algorithm coseAlgorithmIdentifier
+		switch pub.Parameters() {
+		case mldsa.MLDSA44():
+			algorithm = coseAlgMLDSA44
+		case mldsa.MLDSA65():
+			algorithm = coseAlgMLDSA65
+		case mldsa.MLDSA87():
+			algorithm = coseAlgMLDSA87
+		default:
+			return NewDetailedError(ErrorBadAttestationStatementType, "unsupported ML-DSA parameter set %s", pub.Parameters().String())
+		}
+		if alg != int64(algorithm) {
+			return NewDetailedError(ErrorBadAttestationStatementType, "alg %d does not match the ML-DSA parameter set %s", alg, pub.Parameters().String())
+		}
 		if err := mldsa.Verify(pub, []byte(keyAuth), sig, nil); err != nil {
 			return NewDetailedError(ErrorBadAttestationStatementType, "failed validating signature")
 		}
