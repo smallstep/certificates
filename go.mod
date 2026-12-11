@@ -37,7 +37,7 @@ require (
 	github.com/smallstep/scep v0.1.0
 	github.com/stretchr/testify v1.12.1
 	github.com/urfave/cli v1.22.17
-	go.step.sm/crypto v0.94.0
+	go.step.sm/crypto v0.93.1-0.20261211164701-99fdb78c5eb1
 	go.uber.org/mock v0.6.0
 	golang.org/x/crypto v0.61.0
 	golang.org/x/net v0.65.0
