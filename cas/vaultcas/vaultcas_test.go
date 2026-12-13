@@ -5,11 +5,16 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -537,5 +542,221 @@ func TestVaultCAS_loadOptions(t *testing.T) {
 				t.Errorf("VaultCAS.loadOptions() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+// testExpiringVault is a fake Vault that issues a new token on every login and
+// answers 403 "permission denied" to any request that does not carry the token
+// of the last login, like Vault does once the TTL of a token has passed.
+type testExpiringVault struct {
+	mu           sync.Mutex
+	token        string
+	logins       int
+	jwts         []string
+	failLogin    bool
+	failRequests bool
+}
+
+func (v *testExpiringVault) expireToken() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.token = ""
+}
+
+func (v *testExpiringVault) set(failLogin, failRequests bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.failLogin = failLogin
+	v.failRequests = failRequests
+}
+
+func (v *testExpiringVault) loginCount() int {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.logins
+}
+
+func (v *testExpiringVault) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	switch r.URL.Path {
+	case "/v1/auth/approle/login", "/v1/auth/kubernetes/login":
+		if v.failLogin {
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"errors":["invalid credentials"]}`)
+			return
+		}
+		var body struct {
+			JWT string `json:"jwt"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		v.jwts = append(v.jwts, body.JWT)
+		v.logins++
+		v.token = fmt.Sprintf("token-%d", v.logins)
+		fmt.Fprintf(w, `{"auth": {"client_token": %q}}`, v.token)
+		return
+	}
+
+	if v.token == "" || r.Header.Get("X-Vault-Token") != v.token {
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, `{"errors":["permission denied"]}`)
+		return
+	}
+	if v.failRequests {
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"errors":["invalid request"]}`)
+		return
+	}
+
+	switch r.URL.Path {
+	case "/v1/pki/sign/default", "/v1/pki/cert/ca_chain":
+		cert := map[string]any{"data": map[string]any{"certificate": testCertificateSigned + "\n" + testRootCertificate}}
+		_ = json.NewEncoder(w).Encode(cert)
+	case "/v1/pki/revoke":
+		w.WriteHeader(http.StatusOK)
+	default:
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, `{"error":"not found"}`)
+	}
+}
+
+func TestVaultCAS_loginAgain(t *testing.T) {
+	csr := mustParseCertificateRequest(t, testCertificateCsrEc)
+	operations := []struct {
+		name string
+		call func(c *VaultCAS) error
+	}{
+		{"CreateCertificate", func(c *VaultCAS) error {
+			_, err := c.CreateCertificate(&apiv1.CreateCertificateRequest{CSR: csr, Lifetime: time.Hour})
+			return err
+		}},
+		{"GetCertificateAuthority", func(c *VaultCAS) error {
+			_, err := c.GetCertificateAuthority(&apiv1.GetCertificateAuthorityRequest{})
+			return err
+		}},
+		{"RevokeCertificate", func(c *VaultCAS) error {
+			_, err := c.RevokeCertificate(&apiv1.RevokeCertificateRequest{SerialNumber: "1"})
+			return err
+		}},
+	}
+
+	newCAS := func(t *testing.T, v *testExpiringVault) *VaultCAS {
+		t.Helper()
+		srv := httptest.NewServer(v)
+		t.Cleanup(srv.Close)
+		c, err := New(context.Background(), apiv1.Options{
+			CertificateAuthority:            srv.URL,
+			CertificateAuthorityFingerprint: testRootFingerprint,
+			Config: json.RawMessage(`{
+				"AuthType": "approle",
+				"AuthOptions": {"RoleID":"roleID","SecretID":"secretID","IsWrappingToken":false}
+			}`),
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		return c
+	}
+
+	for _, op := range operations {
+		t.Run(op.name+" token expired", func(t *testing.T) {
+			v := &testExpiringVault{}
+			c := newCAS(t, v)
+			if err := op.call(c); err != nil {
+				t.Fatalf("%s() error = %v", op.name, err)
+			}
+			if got := v.loginCount(); got != 1 {
+				t.Fatalf("logins = %d, want 1", got)
+			}
+
+			v.expireToken()
+			if err := op.call(c); err != nil {
+				t.Errorf("%s() after the token expired error = %v", op.name, err)
+			}
+			if got := v.loginCount(); got != 2 {
+				t.Errorf("logins = %d, want 2", got)
+			}
+
+			// The new token is used without logging in again.
+			if err := op.call(c); err != nil {
+				t.Errorf("%s() with the new token error = %v", op.name, err)
+			}
+			if got := v.loginCount(); got != 2 {
+				t.Errorf("logins = %d, want 2", got)
+			}
+		})
+
+		t.Run(op.name+" login fails", func(t *testing.T) {
+			v := &testExpiringVault{}
+			c := newCAS(t, v)
+			v.expireToken()
+			v.set(true, false)
+
+			err := op.call(c)
+			if err == nil {
+				t.Fatalf("%s() error = nil, want error", op.name)
+			}
+			var respErr *vault.ResponseError
+			if !errors.As(err, &respErr) || respErr.StatusCode != http.StatusForbidden {
+				t.Errorf("%s() error = %v, want the 403 response of the request", op.name, err)
+			}
+			if !strings.Contains(err.Error(), "invalid credentials") {
+				t.Errorf("%s() error = %v, want the error of the login", op.name, err)
+			}
+		})
+
+		t.Run(op.name+" other error", func(t *testing.T) {
+			v := &testExpiringVault{}
+			c := newCAS(t, v)
+			v.set(false, true)
+
+			if err := op.call(c); err == nil {
+				t.Fatalf("%s() error = nil, want error", op.name)
+			}
+			if got := v.loginCount(); got != 1 {
+				t.Errorf("logins = %d, want 1", got)
+			}
+		})
+	}
+}
+
+func TestVaultCAS_loginAgain_kubernetes(t *testing.T) {
+	// The kubelet rotates the service account token, so a new login must read
+	// the token file again.
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	writeToken := func(jwt string) {
+		t.Helper()
+		if err := os.WriteFile(tokenPath, []byte(jwt), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeToken("jwt-1")
+
+	v := &testExpiringVault{}
+	srv := httptest.NewServer(v)
+	t.Cleanup(srv.Close)
+	c, err := New(context.Background(), apiv1.Options{
+		CertificateAuthority:            srv.URL,
+		CertificateAuthorityFingerprint: testRootFingerprint,
+		Config: json.RawMessage(fmt.Sprintf(`{
+			"AuthType": "kubernetes",
+			"AuthOptions": {"role": "step-ca", "tokenPath": %q}
+		}`, tokenPath)),
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	v.expireToken()
+	writeToken("jwt-2")
+	if _, err := c.GetCertificateAuthority(&apiv1.GetCertificateAuthorityRequest{}); err != nil {
+		t.Fatalf("VaultCAS.GetCertificateAuthority() after the token expired error = %v", err)
+	}
+
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if want := []string{"jwt-1", "jwt-2"}; !reflect.DeepEqual(v.jwts, want) {
+		t.Errorf("service account tokens sent to Vault = %v, want %v", v.jwts, want)
 	}
 }
