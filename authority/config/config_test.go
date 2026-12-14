@@ -10,6 +10,7 @@ import (
 	"github.com/smallstep/certificates/authority/provisioner"
 	_ "github.com/smallstep/certificates/cas"
 	"go.step.sm/crypto/jose"
+	"go.step.sm/crypto/mldsa"
 )
 
 func TestConfigValidate(t *testing.T) {
@@ -203,6 +204,85 @@ func TestConfigValidate(t *testing.T) {
 				},
 				err: errors.New("tls minVersion cannot exceed tls maxVersion"),
 			}
+		},
+		"tls-serverKey-p384": func(t *testing.T) ConfigValidateTest {
+			return ConfigValidateTest{
+				config: &Config{
+					Address:          "127.0.0.1:443",
+					Root:             []string{"../testdata/secrets/root_ca.crt"},
+					IntermediateCert: "../testdata/secrets/intermediate_ca.crt",
+					IntermediateKey:  "../testdata/secrets/intermediate_ca_key",
+					DNSNames:         []string{"test.smallstep.com"},
+					Password:         "pass",
+					AuthorityConfig:  ac,
+					TLS:              &TLSOptions{ServerKey: &TLSServerKey{Kty: "EC", Crv: "P-384"}},
+				},
+				tls: &TLSOptions{
+					CipherSuites: DefaultTLSOptions.CipherSuites,
+					MinVersion:   DefaultTLSOptions.MinVersion,
+					MaxVersion:   DefaultTLSOptions.MaxVersion,
+					ServerKey:    &TLSServerKey{Kty: "EC", Crv: "P-384"},
+				},
+			}
+		},
+		"tls-serverKey-invalid": func(t *testing.T) ConfigValidateTest {
+			return ConfigValidateTest{
+				config: &Config{
+					Address:          "127.0.0.1:443",
+					Root:             []string{"../testdata/secrets/root_ca.crt"},
+					IntermediateCert: "../testdata/secrets/intermediate_ca.crt",
+					IntermediateKey:  "../testdata/secrets/intermediate_ca_key",
+					DNSNames:         []string{"test.smallstep.com"},
+					Password:         "pass",
+					AuthorityConfig:  ac,
+					TLS:              &TLSOptions{ServerKey: &TLSServerKey{Kty: "OKP", Crv: "X25519"}},
+				},
+				err: errors.New(`invalid tls serverKey: unsupported crv "X25519" for kty OKP: use Ed25519`),
+			}
+		},
+		"tls-serverKey-mldsa-tls12": func(t *testing.T) ConfigValidateTest {
+			err := errors.New("an ML-DSA tls serverKey needs tls minVersion 1.3")
+			if !mldsa.Supported {
+				err = errors.New("invalid tls serverKey: ML-DSA keys need a CA built with Go 1.27 or later")
+			}
+			return ConfigValidateTest{
+				config: &Config{
+					Address:          "127.0.0.1:443",
+					Root:             []string{"../testdata/secrets/root_ca.crt"},
+					IntermediateCert: "../testdata/secrets/intermediate_ca.crt",
+					IntermediateKey:  "../testdata/secrets/intermediate_ca_key",
+					DNSNames:         []string{"test.smallstep.com"},
+					Password:         "pass",
+					AuthorityConfig:  ac,
+					TLS:              &TLSOptions{ServerKey: &TLSServerKey{Kty: "ML-DSA-65"}},
+				},
+				err: err,
+			}
+		},
+		"tls-serverKey-mldsa-tls13": func(t *testing.T) ConfigValidateTest {
+			tc := ConfigValidateTest{
+				config: &Config{
+					Address:          "127.0.0.1:443",
+					Root:             []string{"../testdata/secrets/root_ca.crt"},
+					IntermediateCert: "../testdata/secrets/intermediate_ca.crt",
+					IntermediateKey:  "../testdata/secrets/intermediate_ca_key",
+					DNSNames:         []string{"test.smallstep.com"},
+					Password:         "pass",
+					AuthorityConfig:  ac,
+					TLS:              &TLSOptions{MinVersion: 1.3, ServerKey: &TLSServerKey{Kty: "AKP", Crv: "ML-DSA-65"}},
+				},
+				tls: &TLSOptions{
+					CipherSuites: DefaultTLSOptions.CipherSuites,
+					MinVersion:   1.3,
+					MaxVersion:   DefaultTLSOptions.MaxVersion,
+					ServerKey:    &TLSServerKey{Kty: "AKP", Crv: "ML-DSA-65"},
+				},
+			}
+			if !mldsa.Supported {
+				tc.tls = nil
+				tc.err = errors.New("invalid tls serverKey: ML-DSA keys need a CA built with Go 1.27 or later")
+			}
+			return tc
 		},
 	}
 

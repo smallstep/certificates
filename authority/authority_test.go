@@ -3,8 +3,11 @@ package authority
 import (
 	"context"
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
@@ -23,6 +26,7 @@ import (
 	"github.com/smallstep/certificates/db"
 	"go.step.sm/crypto/jose"
 	"go.step.sm/crypto/minica"
+	"go.step.sm/crypto/mldsa"
 	"go.step.sm/crypto/pemutil"
 )
 
@@ -463,6 +467,68 @@ func TestNewEmbedded_GetTLSCertificate(t *testing.T) {
 	assert.Equals(t, []string{"localhost"}, cert.Leaf.DNSNames)
 	assert.True(t, cert.Leaf.IPAddresses[0].Equal(net.ParseIP("127.0.0.1")))
 	assert.True(t, cert.Leaf.IPAddresses[1].Equal(net.ParseIP("::1")))
+}
+
+func TestNewEmbedded_GetTLSCertificate_serverKey(t *testing.T) {
+	caPEM, err := os.ReadFile("testdata/certs/root_ca.crt")
+	assert.FatalError(t, err)
+	crt, err := pemutil.ReadCertificate("testdata/certs/intermediate_ca.crt")
+	assert.FatalError(t, err)
+	key, err := pemutil.Read("testdata/secrets/intermediate_ca_key", pemutil.WithPassword([]byte("pass")))
+	assert.FatalError(t, err)
+	roots := x509.NewCertPool()
+	assert.True(t, roots.AppendCertsFromPEM(caPEM))
+
+	isEC := func(pub crypto.PublicKey) bool { _, ok := pub.(*ecdsa.PublicKey); return ok }
+	isEd25519 := func(pub crypto.PublicKey) bool { _, ok := pub.(ed25519.PublicKey); return ok }
+	isMLDSA := func(pub crypto.PublicKey) bool { _, ok := pub.(*mldsa.PublicKey); return ok }
+
+	type serverKeyTest struct {
+		name   string
+		key    *config.TLSServerKey
+		wantPK func(crypto.PublicKey) bool
+	}
+	tests := []serverKeyTest{
+		{"default", nil, isEC},
+		{"EC P-384", &config.TLSServerKey{Kty: "EC", Crv: "P-384"}, isEC},
+		{"Ed25519", &config.TLSServerKey{Kty: "Ed25519"}, isEd25519},
+	}
+	if mldsa.Supported {
+		tests = append(tests, serverKeyTest{"ML-DSA-65", &config.TLSServerKey{Kty: "ML-DSA-65"}, isMLDSA})
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a, err := NewEmbedded(WithX509RootBundle(caPEM), WithX509Signer(crt, key.(crypto.Signer)))
+			assert.FatalError(t, err)
+			a.config.TLS = &config.TLSOptions{ServerKey: tt.key}
+
+			cert, err := a.GetTLSCertificate()
+			assert.FatalError(t, err)
+			assert.True(t, tt.wantPK(cert.Leaf.PublicKey))
+
+			// The key must be usable for a TLS 1.3 handshake against the
+			// CA's roots.
+			client, server := net.Pipe()
+			defer client.Close()
+			defer server.Close()
+			done := make(chan error, 1)
+			go func() {
+				done <- tls.Server(server, &tls.Config{
+					MinVersion:   tls.VersionTLS13,
+					Certificates: []tls.Certificate{*cert},
+				}).Handshake()
+			}()
+			conn := tls.Client(client, &tls.Config{
+				MinVersion: tls.VersionTLS13,
+				RootCAs:    roots,
+				ServerName: "localhost",
+			})
+			assert.FatalError(t, conn.Handshake())
+			assert.FatalError(t, <-done)
+			assert.True(t, tt.wantPK(conn.ConnectionState().PeerCertificates[0].PublicKey))
+		})
+	}
 }
 
 func TestAuthority_CloseForReload(t *testing.T) {

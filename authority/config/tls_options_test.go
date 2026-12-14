@@ -1,9 +1,15 @@
 package config
 
 import (
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rsa"
 	"crypto/tls"
 	"reflect"
 	"testing"
+
+	"go.step.sm/crypto/mldsa"
 )
 
 func TestTLSVersion_Validate(t *testing.T) {
@@ -164,6 +170,94 @@ func TestTLSOptions_TLSConfig(t *testing.T) {
 			if got := o.TLSConfig(); !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("TLSOptions.TLSConfig() = %v, want %v", got, tt.want)
 			}
+		})
+	}
+}
+
+func TestTLSServerKey(t *testing.T) {
+	type check func(t *testing.T, key any)
+	ec := func(crv elliptic.Curve) check {
+		return func(t *testing.T, key any) {
+			k, ok := key.(*ecdsa.PrivateKey)
+			if !ok || k.Curve != crv {
+				t.Errorf("got %T, want an ECDSA %s key", key, crv.Params().Name)
+			}
+		}
+	}
+	rsaBits := func(bits int) check {
+		return func(t *testing.T, key any) {
+			k, ok := key.(*rsa.PrivateKey)
+			if !ok || k.N.BitLen() != bits {
+				t.Errorf("got %T, want a %d-bit RSA key", key, bits)
+			}
+		}
+	}
+	ed := func(t *testing.T, key any) {
+		if _, ok := key.(ed25519.PrivateKey); !ok {
+			t.Errorf("got %T, want an Ed25519 key", key)
+		}
+	}
+	ml := func(params mldsa.Parameters) check {
+		return func(t *testing.T, key any) {
+			k, ok := key.(*mldsa.PrivateKey)
+			if !ok || k.PublicKey().Parameters() != params {
+				t.Errorf("got %T, want an %s key", key, params)
+			}
+		}
+	}
+
+	tests := []struct {
+		name    string
+		key     *TLSServerKey
+		mldsa   bool
+		wantErr string
+		check   check
+	}{
+		{"nil is the default", nil, false, "", ec(elliptic.P256())},
+		{"EC", &TLSServerKey{Kty: "EC"}, false, "", ec(elliptic.P256())},
+		{"EC P-384", &TLSServerKey{Kty: "EC", Crv: "P-384"}, false, "", ec(elliptic.P384())},
+		{"EC P-521", &TLSServerKey{Kty: "EC", Crv: "P-521"}, false, "", ec(elliptic.P521())},
+		{"EC bad crv", &TLSServerKey{Kty: "EC", Crv: "P-224"}, false, `unsupported crv "P-224" for kty EC: use P-256, P-384 or P-521`, nil},
+		{"RSA", &TLSServerKey{Kty: "RSA"}, false, "", rsaBits(2048)},
+		{"RSA 3072", &TLSServerKey{Kty: "RSA", Size: 3072}, false, "", rsaBits(3072)},
+		{"RSA too small", &TLSServerKey{Kty: "RSA", Size: 1024}, false, "unsupported size 1024 for kty RSA: use 2048 or more", nil},
+		{"OKP", &TLSServerKey{Kty: "OKP"}, false, "", ed},
+		{"Ed25519", &TLSServerKey{Kty: "Ed25519"}, false, "", ed},
+		{"OKP X25519 cannot sign", &TLSServerKey{Kty: "OKP", Crv: "X25519"}, false, `unsupported crv "X25519" for kty OKP: use Ed25519`, nil},
+		{"AKP", &TLSServerKey{Kty: "AKP"}, true, "", ml(mldsa.MLDSA44())},
+		{"AKP ML-DSA-87", &TLSServerKey{Kty: "AKP", Crv: "ML-DSA-87"}, true, "", ml(mldsa.MLDSA87())},
+		{"ML-DSA-65", &TLSServerKey{Kty: "ML-DSA-65"}, true, "", ml(mldsa.MLDSA65())},
+		{"AKP bad crv", &TLSServerKey{Kty: "AKP", Crv: "ML-DSA-99"}, false, `unsupported crv "ML-DSA-99" for kty AKP: use ML-DSA-44, ML-DSA-65 or ML-DSA-87`, nil},
+		{"bad kty", &TLSServerKey{Kty: "DSA"}, false, `unsupported kty "DSA": use EC, RSA, OKP or AKP`, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.key.IsMLDSA(); got != tt.mldsa {
+				t.Errorf("IsMLDSA() = %v, want %v", got, tt.mldsa)
+			}
+
+			wantErr := tt.wantErr
+			if tt.mldsa && !mldsa.Supported {
+				wantErr = "ML-DSA keys need a CA built with Go 1.27 or later"
+			}
+			err := tt.key.Validate()
+			switch {
+			case wantErr == "" && err != nil:
+				t.Fatalf("Validate() error = %v", err)
+			case wantErr != "" && (err == nil || err.Error() != wantErr):
+				t.Fatalf("Validate() error = %v, want %q", err, wantErr)
+			case wantErr != "":
+				if _, err := tt.key.GenerateSigner(); err == nil {
+					t.Error("GenerateSigner() succeeded for a key Validate() refuses")
+				}
+				return
+			}
+
+			signer, err := tt.key.GenerateSigner()
+			if err != nil {
+				t.Fatalf("GenerateSigner() error = %v", err)
+			}
+			tt.check(t, signer)
 		})
 	}
 }

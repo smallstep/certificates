@@ -21,7 +21,6 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"go.step.sm/crypto/jose"
-	"go.step.sm/crypto/keyutil"
 	"go.step.sm/crypto/pemutil"
 	"go.step.sm/crypto/x509util"
 
@@ -887,15 +886,17 @@ func (a *Authority) GetTLSCertificate() (*tls.Certificate, error) {
 		return nil, errs.Wrap(http.StatusInternalServerError, err, "authority.GetTLSCertificate")
 	}
 
-	// Generate default key.
-	priv, err := keyutil.GenerateDefaultKey()
+	// Generate the key: ECDSA P-256 unless the tls serverKey option asks for
+	// another type.
+	var serverKey *config.TLSServerKey
+	if a.config.TLS != nil {
+		serverKey = a.config.TLS.ServerKey
+	}
+	signer, err := serverKey.GenerateSigner()
 	if err != nil {
 		return fatal(err)
 	}
-	signer, ok := priv.(crypto.Signer)
-	if !ok {
-		return fatal(errors.New("private key is not a crypto.Signer"))
-	}
+	priv := crypto.PrivateKey(signer)
 
 	// prepare the sans: IPv6 DNS hostname representations are converted to their IP representation
 	sans := make([]string, len(a.config.DNSNames))
