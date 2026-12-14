@@ -541,9 +541,9 @@ type stepProvisioner struct {
 
 func logOtt(w http.ResponseWriter, token string) {
 	if rl, ok := w.(logging.ResponseLogger); ok {
-		// Log the token's SHA-256, never the token: it is a bearer credential.
+		// Log a fingerprint of the token, never the token: it is a bearer credential.
 		rl.WithFields(map[string]any{
-			"ott_sha256": fmt.Sprintf("%x", sha256.Sum256([]byte(token))),
+			"ott.fingerprint": fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(token))),
 		})
 	}
 }

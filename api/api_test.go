@@ -1687,7 +1687,7 @@ func TestLogOtt(t *testing.T) {
 	logOtt(rl, token)
 
 	fields := rl.Fields()
-	assert.Equal(t, "66f9a4fac595c9ad6d6f660270e5ea8acdc536739a55aae0bdcd887f8a7cd309", fields["ott_sha256"])
+	assert.Equal(t, "sha256:66f9a4fac595c9ad6d6f660270e5ea8acdc536739a55aae0bdcd887f8a7cd309", fields["ott.fingerprint"])
 	assert.NotContains(t, fields, "ott")
 	for k, v := range fields {
 		assert.NotContains(t, fmt.Sprint(v), token, "field %q holds the token", k)
