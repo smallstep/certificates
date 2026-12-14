@@ -13,6 +13,7 @@ import (
 
 	"go.step.sm/crypto/jose"
 	"go.step.sm/crypto/keyutil"
+	"go.step.sm/crypto/mldsa"
 
 	"github.com/smallstep/certificates/acme"
 	"github.com/smallstep/certificates/api/render"
@@ -174,6 +175,21 @@ func validateJWS(next nextHTTP) nextHTTP {
 			}
 		case jose.ES256, jose.ES384, jose.ES512, jose.EdDSA:
 			// we good
+		case jose.MLDSA44, jose.MLDSA65, jose.MLDSA87:
+			// ML-DSA account keys (RFC 9964). The "alg" names the parameter
+			// set, so a key of another set (or type) cannot be used with it.
+			if !mldsa.Supported {
+				render.Error(w, r, acme.NewError(acme.ErrorBadSignatureAlgorithmType, "unsuitable algorithm: %s", hdr.Algorithm))
+				return
+			}
+			if hdr.JSONWebKey != nil {
+				k, ok := hdr.JSONWebKey.Key.(*mldsa.PublicKey)
+				if !ok || k.Parameters().String() != hdr.Algorithm {
+					render.Error(w, r, acme.NewError(acme.ErrorMalformedType,
+						"jws key type and algorithm do not match"))
+					return
+				}
+			}
 		default:
 			render.Error(w, r, acme.NewError(acme.ErrorBadSignatureAlgorithmType, "unsuitable algorithm: %s", hdr.Algorithm))
 			return
