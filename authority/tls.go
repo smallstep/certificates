@@ -3,6 +3,10 @@ package authority
 import (
 	"context"
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -22,6 +26,7 @@ import (
 
 	"go.step.sm/crypto/jose"
 	"go.step.sm/crypto/keyutil"
+	"go.step.sm/crypto/mldsa"
 	"go.step.sm/crypto/pemutil"
 	"go.step.sm/crypto/x509util"
 
@@ -887,13 +892,9 @@ func (a *Authority) GetTLSCertificate() (*tls.Certificate, error) {
 		return nil, errs.Wrap(http.StatusInternalServerError, err, "authority.GetTLSCertificate")
 	}
 
-	// Generate default key.
-	priv, err := keyutil.GenerateDefaultKey()
+	// Generate key for leaf certificate.
+	signer, err := a.getLeafCertificateSigner()
 	if err != nil {
-		return fatal(err)
-	}
-	signer, ok := priv.(crypto.Signer)
-	if !ok {
 		return fatal(errors.New("private key is not a crypto.Signer"))
 	}
 
@@ -969,7 +970,7 @@ func (a *Authority) GetTLSCertificate() (*tls.Certificate, error) {
 			Bytes: crt.Raw,
 		})...)
 	}
-	keyPEM, err := pemutil.Serialize(priv)
+	keyPEM, err := pemutil.Serialize(signer)
 	if err != nil {
 		return fatal(err)
 	}
@@ -981,6 +982,27 @@ func (a *Authority) GetTLSCertificate() (*tls.Certificate, error) {
 	// Set leaf certificate
 	tlsCrt.Leaf = resp.Certificate
 	return &tlsCrt, nil
+}
+
+func (a *Authority) getLeafCertificateSigner() (crypto.Signer, error) {
+	// IntermediateX509Certs can be empty for an RA mode.
+	if len(a.intermediateX509Certs) == 0 {
+		return keyutil.GenerateDefaultSigner()
+	}
+
+	switch k := a.intermediateX509Certs[0].PublicKey.(type) {
+	case *ecdsa.PublicKey:
+		return ecdsa.GenerateKey(k.Curve, rand.Reader)
+	case *rsa.PublicKey:
+		return rsa.GenerateKey(rand.Reader, k.N.BitLen())
+	case *mldsa.PublicKey:
+		return mldsa.GenerateKey(k.Parameters())
+	case ed25519.PublicKey:
+		_, signer, err := ed25519.GenerateKey(rand.Reader)
+		return signer, err
+	default:
+		return keyutil.GenerateDefaultSigner()
+	}
 }
 
 // RFC 5280, 5.2.5
