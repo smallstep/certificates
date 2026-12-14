@@ -350,6 +350,14 @@ func (c *Config) Validate() error {
 			return errors.New("tls minVersion cannot exceed tls maxVersion")
 		}
 		c.TLS.Renegotiation = c.TLS.Renegotiation || DefaultTLSOptions.Renegotiation
+		if err := c.TLS.ServerKey.Validate(); err != nil {
+			return errors.Wrap(err, "invalid tls serverKey")
+		}
+		// TLS 1.2 has no signature schemes for ML-DSA, so a CA with an ML-DSA
+		// server key could not complete a TLS 1.2 handshake.
+		if c.TLS.ServerKey.IsMLDSA() && c.TLS.MinVersion < 1.3 {
+			return errors.New("an ML-DSA tls serverKey needs tls minVersion 1.3")
+		}
 	}
 
 	// Validate KMS options, nil is ok.

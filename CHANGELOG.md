@@ -31,6 +31,11 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 - Support for ML-DSA (FIPS 204) keys, available when built with Go 1.27 or
   newer. JOSE-based flows (JWK, JWS and JWT tokens) do not support ML-DSA yet.
+- `tls.serverKey` in ca.json sets the key type of the CA's own TLS server
+  certificate, which was always ECDSA P-256. It takes the step CLI's `kty`,
+  `crv` and `size` values, for example `{"kty": "EC", "crv": "P-384"}` or
+  `{"kty": "ML-DSA-65"}`. An ML-DSA server key needs Go 1.27 and
+  `tls.minVersion` 1.3.
 
 ### Changed
 
