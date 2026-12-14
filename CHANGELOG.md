@@ -42,6 +42,11 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 - Go 1.25 support. Go 1.26 or newer is now required.
 
+### Fixed
+
+- ACME order finalization now returns `rejectedIdentifier` when the authority's
+  name policy explicitly denies a requested DNS name or IP address.
+
 ## [0.30.2] - 2026-03-22
 
 - Update golang.org/grpc to patch security advisory

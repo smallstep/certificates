@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"sort"
 	"strings"
@@ -20,6 +21,8 @@ import (
 
 	"github.com/smallstep/certificates/acme/wire"
 	"github.com/smallstep/certificates/authority/provisioner"
+	"github.com/smallstep/certificates/errs"
+	"github.com/smallstep/certificates/policy"
 	"github.com/smallstep/certificates/webhook"
 )
 
@@ -316,6 +319,9 @@ func (o *Order) Finalize(ctx context.Context, db DB, csr *x509.CertificateReques
 			return acmeError
 		}
 
+		if o.deniedIdentifier(err) {
+			return WrapError(ErrorRejectedIdentifierType, err, "identifier denied by name policy")
+		}
 		return WrapErrorISE(err, "error signing certificate for order %s", o.ID)
 	}
 
@@ -337,6 +343,42 @@ func (o *Order) Finalize(ctx context.Context, db DB, csr *x509.CertificateReques
 	}
 
 	return nil
+}
+
+// deniedIdentifier reports whether the authority explicitly denied a DNS
+// name or IP in this order. A template can add names the client never asked
+// for, so a policy error alone does not identify a rejected order identifier.
+func (o *Order) deniedIdentifier(err error) bool {
+	// Only classify direct policy denials. Wrapped signer errors may have a
+	// different meaning and must retain their existing error handling.
+	e, ok := err.(*errs.Error) //nolint:errorlint // require a direct forbidden error
+	if !ok || e == nil || e.Status != http.StatusForbidden {
+		return false
+	}
+	denial, ok := e.Err.(*policy.NamePolicyError) //nolint:errorlint // require a direct name-policy cause
+	if !ok || denial == nil || denial.Reason != policy.NotAllowed || denial.Name == "" {
+		return false
+	}
+
+	// Use the same identifier equivalence as CSR validation, rather than
+	// Unicode case folding, which can equate additional characters.
+	switch denial.NameType {
+	case policy.DNSNameType:
+		name := strings.ToLower(denial.Name)
+		for _, id := range o.Identifiers {
+			if id.Type == DNS && strings.ToLower(id.Value) == name { //nolint:gocritic // match CSR lowercase normalization, not Unicode folding
+				return true
+			}
+		}
+	case policy.IPNameType:
+		ip := net.ParseIP(denial.Name)
+		for _, id := range o.Identifiers {
+			if id.Type == IP && ipsAreEqual(net.ParseIP(id.Value), ip) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // containsWireIdentifiers checks if [Order] contains ACME

@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"reflect"
 	"testing"
@@ -20,6 +22,7 @@ import (
 	"github.com/smallstep/certificates/authority"
 	"github.com/smallstep/certificates/authority/provisioner"
 	"github.com/smallstep/certificates/errs"
+	"github.com/smallstep/certificates/policy"
 	"github.com/smallstep/certificates/webhook"
 	"go.step.sm/crypto/keyutil"
 	"go.step.sm/crypto/x509util"
@@ -313,6 +316,325 @@ func (m *mockSignAuth) Revoke(context.Context, *authority.RevokeOptions) error {
 
 func (m *mockSignAuth) GetBackdate() *time.Duration {
 	return nil
+}
+
+func TestOrder_deniedIdentifier(t *testing.T) {
+	denied := func(typ policy.NameType, name string) error {
+		return &errs.Error{
+			Status: http.StatusForbidden,
+			Err: &policy.NamePolicyError{
+				Reason:   policy.NotAllowed,
+				NameType: typ,
+				Name:     name,
+			},
+		}
+	}
+	tests := []struct {
+		name        string
+		identifiers []Identifier
+		err         error
+		want        bool
+	}{
+		{
+			name:        "ok/dns",
+			identifiers: []Identifier{{Type: DNS, Value: "foo.internal"}},
+			err:         denied(policy.DNSNameType, "foo.internal"),
+			want:        true,
+		},
+		{
+			name:        "ok/ipv4",
+			identifiers: []Identifier{{Type: IP, Value: "192.0.2.1"}},
+			err:         denied(policy.IPNameType, "192.0.2.1"),
+			want:        true,
+		},
+		{
+			name:        "ok/mixed-case-dns",
+			identifiers: []Identifier{{Type: DNS, Value: "BAR.INTERNAL"}},
+			err:         denied(policy.DNSNameType, "bar.internal"),
+			want:        true,
+		},
+		{
+			name:        "ok/mixed-case-policy-name",
+			identifiers: []Identifier{{Type: DNS, Value: "foo.internal"}},
+			err:         denied(policy.DNSNameType, "FOO.INTERNAL"),
+			want:        true,
+		},
+		{
+			name:        "ok/wildcard",
+			identifiers: []Identifier{{Type: DNS, Value: "*.wild.internal"}},
+			err:         denied(policy.DNSNameType, "*.wild.internal"),
+			want:        true,
+		},
+		{
+			name:        "fail/wildcard-base",
+			identifiers: []Identifier{{Type: DNS, Value: "*.wild.internal"}},
+			err:         denied(policy.DNSNameType, "wild.internal"),
+			want:        false,
+		},
+		{
+			name:        "ok/equivalent-ipv6",
+			identifiers: []Identifier{{Type: IP, Value: "2001:0db8:0:0:0:0:0:1"}},
+			err:         denied(policy.IPNameType, "2001:db8::1"),
+			want:        true,
+		},
+		{
+			name:        "ok/ipv4-mapped-ipv6-order",
+			identifiers: []Identifier{{Type: IP, Value: "::ffff:192.0.2.2"}},
+			err:         denied(policy.IPNameType, "192.0.2.2"),
+			want:        true,
+		},
+		{
+			name:        "ok/ipv4-mapped-ipv6-denial",
+			identifiers: []Identifier{{Type: IP, Value: "192.0.2.1"}},
+			err:         denied(policy.IPNameType, "::ffff:192.0.2.1"),
+			want:        true,
+		},
+		{
+			name:        "ok/multiple-identifiers",
+			identifiers: []Identifier{{Type: DNS, Value: "other.internal"}, {Type: IP, Value: "192.0.2.1"}},
+			err:         denied(policy.IPNameType, "192.0.2.1"),
+			want:        true,
+		},
+		{
+			name:        "fail/different-ip",
+			identifiers: []Identifier{{Type: IP, Value: "2001:db8::1"}},
+			err:         denied(policy.IPNameType, "2001:db8::2"),
+			want:        false,
+		},
+		{
+			name:        "fail/invalid-ip",
+			identifiers: []Identifier{{Type: IP, Value: "not-an-ip"}},
+			err:         denied(policy.IPNameType, "not-an-ip"),
+			want:        false,
+		},
+		{
+			name:        "fail/empty-name",
+			identifiers: []Identifier{{Type: DNS, Value: "foo.internal"}},
+			err:         denied(policy.DNSNameType, ""),
+			want:        false,
+		},
+		{
+			name:        "fail/dns-value-with-ip-type",
+			identifiers: []Identifier{{Type: DNS, Value: "foo.internal"}},
+			err:         denied(policy.IPNameType, "foo.internal"),
+			want:        false,
+		},
+		{
+			name:        "fail/ip-value-with-dns-type",
+			identifiers: []Identifier{{Type: IP, Value: "192.0.2.1"}},
+			err:         denied(policy.DNSNameType, "192.0.2.1"),
+			want:        false,
+		},
+		{
+			name:        "fail/nil",
+			identifiers: []Identifier{{Type: DNS, Value: "foo.internal"}},
+			err:         nil,
+			want:        false,
+		},
+		{
+			name:        "fail/typed-nil-outer-error",
+			identifiers: []Identifier{{Type: DNS, Value: "foo.internal"}},
+			err:         (*errs.Error)(nil),
+			want:        false,
+		},
+		{
+			name:        "fail/typed-nil-policy-error",
+			identifiers: []Identifier{{Type: DNS, Value: "foo.internal"}},
+			err:         &errs.Error{Status: http.StatusForbidden, Err: (*policy.NamePolicyError)(nil)},
+			want:        false,
+		},
+		{
+			name:        "fail/wrapped-outer-error",
+			identifiers: []Identifier{{Type: DNS, Value: "foo.internal"}},
+			err:         fmt.Errorf("wrapped: %w", denied(policy.DNSNameType, "foo.internal")),
+			want:        false,
+		},
+		{
+			name:        "fail/wrapped-policy-error",
+			identifiers: []Identifier{{Type: DNS, Value: "foo.internal"}},
+			err:         &errs.Error{Status: http.StatusForbidden, Err: fmt.Errorf("wrapped: %w", &policy.NamePolicyError{Reason: policy.NotAllowed, NameType: policy.DNSNameType, Name: "foo.internal"})},
+			want:        false,
+		},
+		{
+			name:        "fail/template-only-name",
+			identifiers: []Identifier{{Type: DNS, Value: "foo.internal"}},
+			err:         denied(policy.DNSNameType, "other.internal"),
+			want:        false,
+		},
+		{
+			name:        "fail/wrong-name-type",
+			identifiers: []Identifier{{Type: DNS, Value: "foo.internal"}},
+			err:         denied(policy.CNNameType, "foo.internal"),
+			want:        false,
+		},
+		{
+			name:        "fail/unrelated-forbidden",
+			identifiers: []Identifier{{Type: DNS, Value: "foo.internal"}},
+			err:         &errs.Error{Status: http.StatusForbidden, Err: errors.New("unrelated")},
+			want:        false,
+		},
+		{
+			name:        "fail/other-policy-reason",
+			identifiers: []Identifier{{Type: DNS, Value: "foo.internal"}},
+			err:         &errs.Error{Status: http.StatusForbidden, Err: &policy.NamePolicyError{Reason: policy.CannotParseDomain, NameType: policy.DNSNameType, Name: "foo.internal"}},
+			want:        false,
+		},
+		{
+			name:        "fail/other-status",
+			identifiers: []Identifier{{Type: DNS, Value: "foo.internal"}},
+			err:         &errs.Error{Status: http.StatusInternalServerError, Err: &policy.NamePolicyError{Reason: policy.NotAllowed, NameType: policy.DNSNameType, Name: "foo.internal"}},
+			want:        false,
+		},
+		{
+			name:        "fail/no-identifiers",
+			identifiers: []Identifier{},
+			err:         denied(policy.DNSNameType, "foo.internal"),
+			want:        false,
+		},
+		{
+			name:        "fail/non-equivalent-unicode-case-fold",
+			identifiers: []Identifier{{Type: DNS, Value: "ſ.example"}},
+			err:         denied(policy.DNSNameType, "s.example"),
+			want:        false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			o := &Order{Identifiers: tt.identifiers}
+			if got := o.deniedIdentifier(tt.err); got != tt.want {
+				t.Errorf("deniedIdentifier() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestOrder_Finalize_namePolicy exercises the signing error boundary using errors
+// from the real policy engine, while keeping certificate issuance mocked.
+func TestOrder_Finalize_namePolicy(t *testing.T) {
+	engine, err := policy.New(
+		policy.WithExcludedDNSDomains("foo.internal", "other.internal"),
+		policy.WithExcludedIPsOrCIDRs("2001:db8::1"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name       string
+		identifier Identifier
+		csr        *x509.CertificateRequest
+		leaf       *x509.Certificate
+		want       ProblemType
+	}{
+		{
+			name:       "fail/denied-dns",
+			identifier: Identifier{Type: DNS, Value: "foo.internal"},
+			csr:        &x509.CertificateRequest{DNSNames: []string{"foo.internal"}},
+			leaf:       &x509.Certificate{DNSNames: []string{"foo.internal"}},
+			want:       ErrorRejectedIdentifierType,
+		},
+		{
+			name:       "fail/denied-mixed-case-dns",
+			identifier: Identifier{Type: DNS, Value: "FOO.INTERNAL"},
+			csr:        &x509.CertificateRequest{DNSNames: []string{"foo.internal"}},
+			leaf:       &x509.Certificate{DNSNames: []string{"foo.internal"}},
+			want:       ErrorRejectedIdentifierType,
+		},
+		{
+			name:       "fail/denied-ipv6",
+			identifier: Identifier{Type: IP, Value: "2001:0db8:0:0:0:0:0:1"},
+			csr:        &x509.CertificateRequest{IPAddresses: []net.IP{net.ParseIP("2001:db8::1")}},
+			leaf:       &x509.Certificate{IPAddresses: []net.IP{net.ParseIP("2001:db8::1")}},
+			want:       ErrorRejectedIdentifierType,
+		},
+		{
+			name:       "fail/denied-template-only-name",
+			identifier: Identifier{Type: DNS, Value: "allowed.internal"},
+			csr:        &x509.CertificateRequest{DNSNames: []string{"allowed.internal"}},
+			leaf:       &x509.Certificate{DNSNames: []string{"allowed.internal", "other.internal"}},
+			want:       ErrorServerInternalType,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Match the authority's conversion of a name-policy failure into
+			// an errs.Error before returning it from signing.
+			var denial *errs.Error
+			if err := engine.IsX509CertificateAllowed(tt.leaf); !errors.As(err, &denial) {
+				t.Fatalf("expected a forbidden policy error, got %v", err)
+			}
+			assert.Equals(t, denial.Status, http.StatusForbidden)
+
+			o := &Order{
+				ID:               "oID",
+				AccountID:        "accID",
+				Status:           StatusReady,
+				ExpiresAt:        clock.Now().Add(5 * time.Minute),
+				AuthorizationIDs: []string{"a"},
+				Identifiers:      []Identifier{tt.identifier},
+			}
+			db := &MockDB{
+				MockGetAuthorization: func(context.Context, string) (*Authorization, error) {
+					return &Authorization{ID: "a", Status: StatusValid}, nil
+				},
+				MockCreateCertificate: func(context.Context, *Certificate) error {
+					t.Fatal("certificate must not be created after signing fails")
+					return nil
+				},
+				MockUpdateOrder: func(context.Context, *Order) error {
+					t.Fatal("ready order must not be updated after signing fails")
+					return nil
+				},
+			}
+			prov := &MockProvisioner{
+				MauthorizeSign: func(_ context.Context, token string) ([]provisioner.SignOption, error) {
+					assert.Equals(t, token, "")
+					return nil, nil
+				},
+				MgetOptions: func() *provisioner.Options {
+					return nil
+				},
+			}
+			var signed bool
+			ca := &mockSignAuth{
+				signWithContext: func(_ context.Context, csr *x509.CertificateRequest, _ provisioner.SignOptions, _ ...provisioner.SignOption) ([]*x509.Certificate, error) {
+					signed = true
+					assert.Equals(t, csr, tt.csr)
+					return nil, denial
+				},
+			}
+
+			err := o.Finalize(context.Background(), db, tt.csr, ca, prov)
+			var got *Error
+			if !errors.As(err, &got) {
+				t.Fatalf("expected an ACME error, got %v", err)
+			}
+			assert.Equals(t, signed, true)
+			assert.Equals(t, o.Status, StatusReady)
+			assert.Equals(t, o.CertificateID, "")
+			if !errors.Is(got.Cause(), denial) {
+				t.Errorf("ACME error did not preserve signing error: %v", got.Cause())
+			}
+
+			want := NewError(tt.want, "")
+			assert.Equals(t, got.Type, want.Type)
+			assert.Equals(t, got.Detail, want.Detail)
+			assert.Equals(t, got.Status, want.Status)
+
+			w := httptest.NewRecorder()
+			got.Render(w, httptest.NewRequest(http.MethodPost, "/", http.NoBody))
+			assert.Equals(t, w.Code, want.Status)
+			assert.Equals(t, w.Header().Get("Content-Type"), "application/problem+json")
+			var response map[string]any
+			if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+				t.Fatal(err)
+			}
+			assert.Equals(t, response, map[string]any{
+				"type":   want.Type,
+				"detail": want.Detail,
+			})
+		})
+	}
 }
 
 func TestOrder_Finalize(t *testing.T) {
