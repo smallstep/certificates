@@ -93,11 +93,24 @@ func verifyContentType(next nextHTTP) nextHTTP {
 	}
 }
 
+// maxRequestBodySize is the maximum size of an ACME request body. The body is
+// buffered in memory before the request is authenticated, so this limit bounds
+// the memory an unauthenticated client can make the CA allocate per request.
+// ACME request bodies are small; the largest are order finalizations carrying a
+// CSR, which stay well below this limit.
+const maxRequestBodySize = 2 << 20 // 2 MiB
+
 // parseJWS is a middleware that parses a request body into a JSONWebSignature struct.
 func parseJWS(next nextHTTP) nextHTTP {
 	return func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(r.Body)
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBodySize))
 		if err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				render.Error(w, r, acme.NewError(acme.ErrorMalformedType,
+					"request body exceeds maximum size of %d bytes", maxRequestBodySize))
+				return
+			}
 			render.Error(w, r, acme.WrapErrorISE(err, "failed to read request body"))
 			return
 		}
