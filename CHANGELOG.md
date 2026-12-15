@@ -83,9 +83,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 - Redact the path and query of webhook URLs from transport errors, so tokens in
   a webhook URL no longer leak into logs (smallstep/certificates#2846)
-- Update go-jose to v4.1.6 or newer to fix a denial of service when parsing
-  JWKs that contain RSA keys, which unauthenticated ACME clients can send
-  (GHSA-mgcc-cww5-fp2q, smallstep/certificates#2844)
+- Update go-jose to v4.1.6 to address GHSA-mgcc-cww5-fp2q (smallstep/certificates#2844)
 
 ## [0.30.2] - 2026-03-22
 
