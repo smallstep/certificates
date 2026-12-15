@@ -568,6 +568,41 @@ func TestCAHealth(t *testing.T) {
 	}
 }
 
+func TestCAMaxRequestBodySize(t *testing.T) {
+	config, err := authority.LoadConfiguration("testdata/ca.json")
+	assert.FatalError(t, err)
+	ca, err := New(config)
+	assert.FatalError(t, err)
+
+	// A JSON body of exactly n bytes that is not a valid sign request.
+	body := func(n int) string {
+		const prefix, suffix = `{"ott":"`, `"}`
+		return prefix + strings.Repeat("a", n-len(prefix)-len(suffix)) + suffix
+	}
+
+	tests := []struct {
+		name   string
+		path   string
+		body   string
+		status int
+	}{
+		{"ok at limit", "/sign", body(maxRequestBodySize), http.StatusBadRequest},
+		{"fail over limit", "/sign", body(maxRequestBodySize + 1), http.StatusRequestEntityTooLarge},
+		{"fail over limit 1.0", "/1.0/sign", body(maxRequestBodySize + 1), http.StatusRequestEntityTooLarge},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rq, err := http.NewRequest("POST", tt.path, strings.NewReader(tt.body))
+			assert.FatalError(t, err)
+			rr := httptest.NewRecorder()
+
+			ctx := authority.NewContext(context.Background(), ca.auth)
+			ca.srv.Handler.ServeHTTP(rr, rq.WithContext(ctx))
+			assert.Equals(t, rr.Code, tt.status)
+		})
+	}
+}
+
 func TestCARenew(t *testing.T) {
 	pub, priv, err := keyutil.GenerateDefaultKeyPair()
 	assert.FatalError(t, err)

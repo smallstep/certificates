@@ -44,6 +44,10 @@ import (
 	"github.com/smallstep/certificates/server"
 )
 
+// maxRequestBodySize is the maximum size of a request body. It must not be
+// lower than the limit enforced by the SCEP API.
+const maxRequestBodySize = 2 << 20 // 2 MiB
+
 type options struct {
 	configFile      string
 	linkedCAToken   string
@@ -234,9 +238,14 @@ func (ca *CA) Init(cfg *config.Config) (*CA, error) {
 	insecureMux := chi.NewRouter()
 	insecureHandler := http.Handler(insecureMux)
 
-	// Add HEAD middleware
-	mux.Use(middleware.GetHead)
-	insecureMux.Use(middleware.GetHead)
+	// Limit the size of the request bodies.
+	limitBody := func(next http.Handler) http.Handler {
+		return http.MaxBytesHandler(next, maxRequestBodySize)
+	}
+
+	// Add HEAD and body limit middlewares
+	mux.Use(middleware.GetHead, limitBody)
+	insecureMux.Use(middleware.GetHead, limitBody)
 
 	// Add regular CA api endpoints in / and /1.0
 	api.Route(mux)

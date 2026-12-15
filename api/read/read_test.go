@@ -55,6 +55,37 @@ func TestJSON(t *testing.T) {
 	}
 }
 
+func TestJSON_MaxBytesError(t *testing.T) {
+	body := `{"foo":"` + strings.Repeat("a", 64) + `"}`
+
+	t.Run("JSON", func(t *testing.T) {
+		r := http.MaxBytesReader(httptest.NewRecorder(), io.NopCloser(strings.NewReader(body)), 16)
+		var v map[string]any
+		err := JSON(r, &v)
+		e, ok := errors.AsType[*errs.Error](err)
+		if assert.True(t, ok, "error type = %T, wants *errs.Error", err) {
+			assert.Equal(t, http.StatusRequestEntityTooLarge, e.StatusCode())
+			assert.Equal(t, "request body exceeds the maximum size of 16 bytes", e.Message())
+		}
+	})
+
+	t.Run("ProtoJSON", func(t *testing.T) {
+		r := http.MaxBytesReader(httptest.NewRecorder(), io.NopCloser(strings.NewReader(body)), 16)
+		err := ProtoJSON(r, new(linkedca.Policy))
+		e, ok := errors.AsType[*errs.Error](err)
+		if assert.True(t, ok, "error type = %T, wants *errs.Error", err) {
+			assert.Equal(t, http.StatusRequestEntityTooLarge, e.StatusCode())
+			assert.Equal(t, "request body exceeds the maximum size of 16 bytes", e.Message())
+		}
+	})
+
+	t.Run("within limit", func(t *testing.T) {
+		r := http.MaxBytesReader(httptest.NewRecorder(), io.NopCloser(strings.NewReader(body)), int64(len(body)))
+		var v map[string]any
+		assert.NoError(t, JSON(r, &v))
+	})
+}
+
 func TestProtoJSON(t *testing.T) {
 
 	p := new(linkedca.Policy) // TODO(hs): can we use something different, so we don't need the import?
