@@ -56,6 +56,23 @@ type DB interface {
 	UpdateOrder(ctx context.Context, o *Order) error
 }
 
+// FingerprintDB is an optional interface that a DB can implement to customize
+// how the attested key fingerprint of an order is retrieved. If implemented,
+// it replaces the default lookup, and the authorizations are not read.
+//
+// GetOrderFingerprint is called on the finalization of every order:
+//
+//   - A non-empty fingerprint must match the fingerprint of the CSR key.
+//   - An empty fingerprint skips the check. Return it for orders without a
+//     device-attest-01 challenge.
+//   - To reject an order, return a new [Error] of type [ErrorUnauthorizedType].
+//     Any other error is reported as an internal server error.
+//
+// A type that wraps a DB must forward this method to keep the custom behavior.
+type FingerprintDB interface {
+	GetOrderFingerprint(ctx context.Context, o *Order) (string, error)
+}
+
 // WireDB is the interface used for operations on ACME Orders for Wire identifiers. This
 // is not a general purpose interface, and it should only be used when Wire identifiers
 // are enabled in the CA configuration. Currently it provides a runtime assertion only;

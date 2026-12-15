@@ -79,6 +79,16 @@ var (
 	StrictFQDN bool
 )
 
+const (
+	// maxKeyAuthorizationSize is the maximum number of bytes read from the body of
+	// an http-01 challenge response.
+	maxKeyAuthorizationSize = 1024
+
+	// maxResponseHeaderBytes is the maximum number of bytes read from the headers
+	// of an http-01 challenge response.
+	maxResponseHeaderBytes = 16 << 10
+)
+
 // Challenge represents an ACME response Challenge type.
 type Challenge struct {
 	ID              string        `json:"-"`
@@ -163,11 +173,15 @@ func http01Validate(ctx context.Context, ch *Challenge, db DB, jwk *jose.JSONWeb
 			"error doing http GET for url %s with status code %d", u, resp.StatusCode))
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxKeyAuthorizationSize+1))
 	if err != nil {
-		return WrapErrorISE(err, "error reading "+
-			"response body for url %s", u)
+		return WrapErrorISE(err, "error reading response body for url %s", u)
 	}
+	if len(body) > maxKeyAuthorizationSize {
+		return storeError(ctx, db, ch, true, NewError(ErrorRejectedIdentifierType,
+			"response body for url %s exceeds %d bytes", u, maxKeyAuthorizationSize))
+	}
+
 	keyAuth := strings.TrimSpace(string(body))
 
 	expected, err := KeyAuthorization(ch.Token, jwk)
@@ -949,12 +963,11 @@ func deviceAttest01Validate(ctx context.Context, ch *Challenge, db DB, jwk *jose
 			return WrapErrorISE(err, "error validating attestation")
 		}
 
-		// TODO(hs): currently this will allow a request for which no PermanentIdentifiers have been
-		// extracted from the AK certificate. This is currently the case for AK certs from the CLI, as we
-		// haven't implemented a way for AK certs requested by the CLI to always contain the requested
-		// PermanentIdentifier. Omitting the check below doesn't allow just any request, as the Order can
-		// still fail if the challenge value isn't equal to the CSR subject.
-		if len(data.PermanentIdentifiers) > 0 && !slices.Contains(data.PermanentIdentifiers, ch.Value) { // TODO(hs): add support for HardwareModuleName
+		if len(data.PermanentIdentifiers) == 0 {
+			return storeError(ctx, db, ch, true, NewDetailedError(ErrorBadAttestationStatementType, "no attested permanent identifiers available"))
+		}
+
+		if !slices.Contains(data.PermanentIdentifiers, ch.Value) { // TODO(hs): add support for HardwareModuleName
 			subproblem := NewSubproblemWithIdentifier(
 				ErrorRejectedIdentifierType,
 				Identifier{Type: "permanent-identifier", Value: ch.Value},
@@ -1093,16 +1106,6 @@ func doTPMAttestationFormat(_ context.Context, prov Provisioner, ch *Challenge, 
 
 	// TODO(hs): implement revocation check; Verify() doesn't perform CRL check nor OCSP lookup.
 
-	sans, err := x509util.ParseSubjectAlternativeNames(akCert)
-	if err != nil {
-		return nil, WrapDetailedError(ErrorBadAttestationStatementType, err, "failed parsing AK certificate Subject Alternative Names")
-	}
-
-	permanentIdentifiers := make([]string, len(sans.PermanentIdentifiers))
-	for i, pi := range sans.PermanentIdentifiers {
-		permanentIdentifiers[i] = pi.Identifier
-	}
-
 	// extract and validate pubArea, sig, certInfo and alg properties from the request body
 	pubArea, ok := att.AttStatement["pubArea"].([]byte)
 	if !ok {
@@ -1192,6 +1195,11 @@ func doTPMAttestationFormat(_ context.Context, prov Provisioner, ch *Challenge, 
 		return nil, WrapDetailedError(ErrorBadAttestationStatementType, err, "failed getting public key")
 	}
 
+	permanentIdentifiers, err := extractPermanentIdentifiers(akCert)
+	if err != nil {
+		return nil, WrapDetailedError(ErrorBadAttestationStatementType, err, "could not extract permanent identifiers")
+	}
+
 	data := &tpmAttestationData{
 		Certificate:          akCert,
 		VerifiedChains:       verifiedChains,
@@ -1204,6 +1212,55 @@ func doTPMAttestationFormat(_ context.Context, prov Provisioner, ch *Challenge, 
 
 	// TODO(hs): pass more attestation data, so that that can be used/recorded too?
 	return data, nil
+}
+
+func extractPermanentIdentifiers(cert *x509.Certificate) ([]string, error) {
+	sans, err := x509util.ParseSubjectAlternativeNames(cert)
+	if err != nil {
+		return nil, fmt.Errorf("failed parsing AK certificate Subject Alternative Names: %w", err)
+	}
+
+	if len(sans.PermanentIdentifiers) > 0 {
+		permanentIdentifiers := make([]string, len(sans.PermanentIdentifiers))
+		for i, pi := range sans.PermanentIdentifiers {
+			permanentIdentifiers[i] = pi.Identifier
+		}
+		return permanentIdentifiers, nil
+	}
+
+	// if no PermanentIdentifier SANs are available, look for a TPM EK URI
+	// in the URI SANs instead.
+	var permanentIdentifiers []string
+	for _, u := range sans.URIs {
+		ok, err := validateTPMIdentifierURI(u)
+		if err != nil {
+			return nil, fmt.Errorf("failed validating TPM identifier URI: %w", err)
+		}
+		if ok {
+			permanentIdentifiers = append(permanentIdentifiers, u.String())
+		}
+	}
+
+	return permanentIdentifiers, nil
+}
+
+// validateTPMIdentifierURI reports whether the provided URI is a TPM
+// identifier URI.
+func validateTPMIdentifierURI(u *url.URL) (bool, error) {
+	if u == nil || u.Scheme != "urn" || !strings.HasPrefix(u.Opaque, "ek:sha256:") {
+		return false, nil
+	}
+
+	data, err := base64.StdEncoding.DecodeString(u.Opaque[10:])
+	if err != nil {
+		return false, fmt.Errorf("failed base64 decoding URI %q: %w", u.String(), err)
+	}
+
+	if len(data) != 32 {
+		return false, fmt.Errorf("invalid TPM URI length %d", len(data))
+	}
+
+	return true, nil
 }
 
 var (

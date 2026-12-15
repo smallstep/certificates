@@ -199,10 +199,11 @@ func (p *AWS) GetTokenID(token string) (string, error) {
 		return "", err
 	}
 	// If TOFU is disabled create an ID for the token, so it cannot be reused.
-	// The timestamps, document and signatures should be mostly unique.
+	// The timestamps, document and signatures should be mostly unique. The ID
+	// is derived from the canonical encoding of the token rather than from its
+	// raw text, as the same signed token has multiple valid spellings.
 	if p.DisableTrustOnFirstUse {
-		sum := sha256.Sum256([]byte(token))
-		return strings.ToLower(hex.EncodeToString(sum[:])), nil
+		return TokenID(token)
 	}
 
 	// Use provisioner + instance-id as the identifier.

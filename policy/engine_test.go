@@ -1191,9 +1191,124 @@ func TestNamePolicyEngine_X509_AllAllowed(t *testing.T) {
 			},
 			want: false,
 			wantErr: &NamePolicyError{
-				Reason:   CannotParseDomain, // CN cannot be parsed as DNS in this case
+				Reason:   NotAllowed,
 				NameType: CNNameType,
 				Name:     "this name is not allowed",
+			},
+		},
+		{
+			name: "fail/subject-permitted-and-excluded",
+			options: []NamePolicyOption{
+				WithSubjectCommonNameVerification(),
+				WithPermittedCommonNames("foo"),
+				WithExcludedCommonNames("bar"),
+			},
+			cert: &x509.Certificate{
+				Subject: pkix.Name{
+					CommonName: "baz",
+				},
+			},
+			want: false,
+			wantErr: &NamePolicyError{
+				Reason:   NotAllowed,
+				NameType: CNNameType,
+				Name:     "baz",
+			},
+		},
+		{
+			name: "fail/subject-excluded-with-dns-wildcard-allowed",
+			options: []NamePolicyOption{
+				WithSubjectCommonNameVerification(),
+				WithExcludedCommonNames("sub.example.com"),
+				WithPermittedDNSDomains("*.example.com"),
+			},
+			cert: &x509.Certificate{
+				Subject: pkix.Name{
+					CommonName: "sub.example.com",
+				},
+				DNSNames: []string{"test.example.com"},
+			},
+			wantErr: &NamePolicyError{
+				Reason:   NotAllowed,
+				NameType: CNNameType,
+				Name:     "sub.example.com",
+			},
+		},
+		{
+			name: "fail/subject-excluded-with-dns-wildcard-exclusion",
+			options: []NamePolicyOption{
+				WithSubjectCommonNameVerification(),
+				WithExcludedCommonNames("sub.example.com"),
+				WithExcludedDNSDomains("*.another.example.com"),
+			},
+			cert: &x509.Certificate{
+				Subject: pkix.Name{
+					CommonName: "sub.another.example.com",
+				},
+			},
+			wantErr: &NamePolicyError{
+				Reason:   NotAllowed,
+				NameType: CNNameType,
+				Name:     "sub.another.example.com",
+			},
+		},
+		{
+			name: "fail/subject-excluded-with-ip-range-exclusion",
+			options: []NamePolicyOption{
+				WithSubjectCommonNameVerification(),
+				WithExcludedCommonNames("sub.example.com"),
+				WithExcludedIPRanges(
+					&net.IPNet{
+						IP:   net.ParseIP("127.0.0.1"),
+						Mask: net.IPv4Mask(255, 255, 255, 0),
+					},
+				),
+			},
+			cert: &x509.Certificate{
+				Subject: pkix.Name{
+					CommonName: "127.0.0.2",
+				},
+			},
+			wantErr: &NamePolicyError{
+				Reason:   NotAllowed,
+				NameType: CNNameType,
+				Name:     "127.0.0.2",
+			},
+		},
+		{
+			name: "fail/subject-excluded-with-email-exclusion",
+			options: []NamePolicyOption{
+				WithSubjectCommonNameVerification(),
+				WithExcludedCommonNames("sub.example.com"),
+				WithExcludedEmailAddresses("@example.local"),
+			},
+			cert: &x509.Certificate{
+				Subject: pkix.Name{
+					CommonName: "mail@example.local",
+				},
+			},
+			wantErr: &NamePolicyError{
+				Reason:   NotAllowed,
+				NameType: CNNameType,
+				Name:     "mail@example.local",
+			},
+		},
+		{
+			name: "fail/subject-excluded-with-uri-exclusion",
+			options: []NamePolicyOption{
+				WithSubjectCommonNameVerification(),
+				WithExcludedCommonNames("sub.example.com"),
+				WithExcludedURIDomains("*.example.com"),
+			},
+			cert: &x509.Certificate{
+				Subject: pkix.Name{
+					CommonName: "https://www.example.com",
+				},
+			},
+			wantErr: &NamePolicyError{
+				Reason:   NotAllowed,
+				NameType: CNNameType,
+				Name:     "https://www.example.com",
 			},
 		},
 		{
@@ -1248,6 +1363,89 @@ func TestNamePolicyEngine_X509_AllAllowed(t *testing.T) {
 				Reason:   NotAllowed,
 				NameType: CNNameType,
 				Name:     "example.local",
+			},
+		},
+		{
+			name: "fail/subject-dns-not-permitted",
+			options: []NamePolicyOption{
+				WithSubjectCommonNameVerification(),
+				WithPermittedCommonNames("foo"),
+				WithPermittedDNSDomains("*.local"),
+			},
+			cert: &x509.Certificate{
+				Subject: pkix.Name{
+					CommonName: "example.notlocal",
+				},
+			},
+			want: false,
+			wantErr: &NamePolicyError{
+				Reason:   NotAllowed,
+				NameType: CNNameType,
+				Name:     "example.notlocal",
+			},
+		},
+		{
+			name: "fail/subject-permitted-with-dns-permitted",
+			options: []NamePolicyOption{
+				WithSubjectCommonNameVerification(),
+				WithPermittedCommonNames("sub.example.com"),
+				WithPermittedDNSDomains("*.example.com"),
+			},
+			cert: &x509.Certificate{
+				Subject: pkix.Name{
+					CommonName: "test.local",
+				},
+			},
+			want: false,
+			wantErr: &NamePolicyError{
+				Reason:   NotAllowed,
+				NameType: CNNameType,
+				Name:     "test.local",
+			},
+		},
+		{
+			// A Common Name that isn't permitted as a Common Name falls through to be
+			// validated against the other name type constraints. When it can't be
+			// parsed as the type it represents (a DNS name here), a parse error is
+			// returned rather than a not-allowed error.
+			name: "fail/subject-permitted-with-dns-parse-error",
+			options: []NamePolicyOption{
+				WithSubjectCommonNameVerification(),
+				WithPermittedCommonNames("foo"),
+				WithPermittedDNSDomains("*.local"),
+			},
+			cert: &x509.Certificate{
+				Subject: pkix.Name{
+					CommonName: "name with space.local",
+				},
+			},
+			want: false,
+			wantErr: &NamePolicyError{
+				Reason:   CannotParseDomain,
+				NameType: CNNameType,
+				Name:     "name with space.local",
+			},
+		},
+		{
+			// A Common Name that isn't permitted as a Common Name falls through and is
+			// rejected when it matches an excluded constraint of the name type it
+			// represents.
+			name: "fail/subject-permitted-with-excluded-dns-match",
+			options: []NamePolicyOption{
+				WithSubjectCommonNameVerification(),
+				WithPermittedCommonNames("sub.example.com"),
+				WithExcludedDNSDomains("*.local"),
+			},
+			cert: &x509.Certificate{
+				Subject: pkix.Name{
+					CommonName: "test.local",
+				},
+			},
+			want: false,
+			wantErr: &NamePolicyError{
+				Reason:   NotAllowed,
+				NameType: CNNameType,
+				Name:     "test.local",
 			},
 		},
 		{
@@ -2264,6 +2462,183 @@ func TestNamePolicyEngine_X509_AllAllowed(t *testing.T) {
 			options: []NamePolicyOption{
 				WithSubjectCommonNameVerification(),
 				WithExcludedURIDomains("*.smallstep.com"),
+			},
+			cert: &x509.Certificate{
+				Subject: pkix.Name{
+					CommonName: "https://www.example.com",
+				},
+			},
+			want: true,
+		},
+		{
+			name: "ok/subject-excluded-with-dns-wildcard-allowed",
+			options: []NamePolicyOption{
+				WithSubjectCommonNameVerification(),
+				WithExcludedCommonNames("sub.example.com"),
+				WithPermittedDNSDomains("*.another.example.com"),
+			},
+			cert: &x509.Certificate{
+				Subject: pkix.Name{
+					CommonName: "sub.another.example.com",
+				},
+				DNSNames: []string{"test.another.example.com"},
+			},
+		},
+		{
+			name: "ok/subject-excluded-with-ipv4-range-allowed",
+			options: []NamePolicyOption{
+				WithSubjectCommonNameVerification(),
+				WithExcludedCommonNames("sub.example.com"),
+				WithPermittedIPRanges(
+					&net.IPNet{
+						IP:   net.ParseIP("127.0.0.1"),
+						Mask: net.IPv4Mask(255, 255, 255, 0),
+					},
+				),
+			},
+			cert: &x509.Certificate{
+				Subject: pkix.Name{
+					CommonName: "127.0.0.2",
+				},
+			},
+			want: true,
+		},
+		{
+			name: "ok/subject-excluded-with-ipv6-range-allowed",
+			options: []NamePolicyOption{
+				WithSubjectCommonNameVerification(),
+				WithExcludedCommonNames("sub.example.com"),
+				WithPermittedIPRanges(
+					&net.IPNet{
+						IP:   net.ParseIP("2001:0db8:85a3:0000:0000:8a2e:0370:7334"),
+						Mask: net.CIDRMask(120, 128),
+					},
+				),
+			},
+			cert: &x509.Certificate{
+				Subject: pkix.Name{
+					CommonName: "2001:0db8:85a3:0000:0000:8a2e:0370:7339",
+				},
+			},
+			want: true,
+		},
+		{
+			name: "ok/subject-excluded-with-email-allowed",
+			options: []NamePolicyOption{
+				WithSubjectCommonNameVerification(),
+				WithExcludedCommonNames("sub.example.com"),
+				WithPermittedEmailAddresses("@example.local"),
+			},
+			cert: &x509.Certificate{
+				Subject: pkix.Name{
+					CommonName: "mail@example.local",
+				},
+			},
+			want: true,
+		},
+		{
+			name: "ok/subject-excluded-with-uri-allowed",
+			options: []NamePolicyOption{
+				WithSubjectCommonNameVerification(),
+				WithExcludedCommonNames("sub.example.com"),
+				WithPermittedURIDomains("*.example.com"),
+			},
+			cert: &x509.Certificate{
+				Subject: pkix.Name{
+					CommonName: "https://www.example.com",
+				},
+			},
+			want: true,
+		},
+		{
+			// A Common Name that isn't explicitly permitted as a Common Name, but
+			// that is allowed when interpreted as one of the other name types (a DNS
+			// name in this case), results in a certificate being issued.
+			name: "ok/subject-permitted-with-dns-wildcard-allowed",
+			options: []NamePolicyOption{
+				WithSubjectCommonNameVerification(),
+				WithPermittedCommonNames("sub.example.com"),
+				WithPermittedDNSDomains("*.another.example.com"),
+			},
+			cert: &x509.Certificate{
+				Subject: pkix.Name{
+					CommonName: "sub.another.example.com",
+				},
+			},
+			want: true,
+		},
+		{
+			name: "ok/subject-permitted-with-dns-excluded",
+			options: []NamePolicyOption{
+				WithSubjectCommonNameVerification(),
+				WithPermittedCommonNames("sub.example.com"),
+				WithExcludedDNSDomains("*.example.com"),
+			},
+			cert: &x509.Certificate{
+				Subject: pkix.Name{
+					CommonName: "sub.example.com",
+				},
+			},
+			want: true,
+		},
+		{
+			name: "ok/subject-permitted-with-ipv4-range-allowed",
+			options: []NamePolicyOption{
+				WithSubjectCommonNameVerification(),
+				WithPermittedCommonNames("sub.example.com"),
+				WithPermittedIPRanges(
+					&net.IPNet{
+						IP:   net.ParseIP("127.0.0.1"),
+						Mask: net.IPv4Mask(255, 255, 255, 0),
+					},
+				),
+			},
+			cert: &x509.Certificate{
+				Subject: pkix.Name{
+					CommonName: "127.0.0.2",
+				},
+			},
+			want: true,
+		},
+		{
+			name: "ok/subject-permitted-with-ipv6-range-allowed",
+			options: []NamePolicyOption{
+				WithSubjectCommonNameVerification(),
+				WithPermittedCommonNames("sub.example.com"),
+				WithPermittedIPRanges(
+					&net.IPNet{
+						IP:   net.ParseIP("2001:0db8:85a3:0000:0000:8a2e:0370:7334"),
+						Mask: net.CIDRMask(120, 128),
+					},
+				),
+			},
+			cert: &x509.Certificate{
+				Subject: pkix.Name{
+					CommonName: "2001:0db8:85a3:0000:0000:8a2e:0370:7339",
+				},
+			},
+			want: true,
+		},
+		{
+			name: "ok/subject-permitted-with-email-allowed",
+			options: []NamePolicyOption{
+				WithSubjectCommonNameVerification(),
+				WithPermittedCommonNames("sub.example.com"),
+				WithPermittedEmailAddresses("@example.local"),
+			},
+			cert: &x509.Certificate{
+				Subject: pkix.Name{
+					CommonName: "mail@example.local",
+				},
+			},
+			want: true,
+		},
+		{
+			name: "ok/subject-permitted-with-uri-allowed",
+			options: []NamePolicyOption{
+				WithSubjectCommonNameVerification(),
+				WithPermittedCommonNames("sub.example.com"),
+				WithPermittedURIDomains("*.example.com"),
 			},
 			cert: &x509.Certificate{
 				Subject: pkix.Name{

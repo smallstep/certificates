@@ -7,21 +7,29 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/pem"
+	"errors"
+	"io"
+	"math/big"
 	"net/url"
 	"testing"
+	"time"
 
-	"github.com/smallstep/certificates/authority/config"
-	"github.com/smallstep/certificates/authority/provisioner"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/smallstep/linkedca"
 	"github.com/smallstep/pkcs7"
 	"github.com/smallstep/scep"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
+	scepx509util "github.com/smallstep/scep/x509util"
 	"go.step.sm/crypto/keyutil"
 	"go.step.sm/crypto/minica"
 	"go.step.sm/crypto/randutil"
 	"go.step.sm/crypto/x509util"
+
+	"github.com/smallstep/certificates/authority/config"
+	"github.com/smallstep/certificates/authority/provisioner"
 )
 
 func generateContent(t *testing.T, size int) []byte {
@@ -326,4 +334,328 @@ func TestAuthority_SignCSR(t *testing.T) {
 			tt.validate(t, got)
 		})
 	}
+}
+
+func newTestAuthority(t *testing.T, ca *minica.CA) *Authority {
+	t.Helper()
+
+	sa := &signAuthority{ca: ca}
+	authority, err := New(sa, Options{
+		Roots:                []*x509.Certificate{ca.Root},
+		Intermediates:        []*x509.Certificate{ca.Intermediate},
+		SignerCert:           ca.Intermediate,
+		Signer:               ca.Signer,
+		Decrypter:            ca.Signer.(*rsa.PrivateKey),
+		DecrypterCert:        ca.Intermediate,
+		SCEPProvisionerNames: []string{"scep"},
+	})
+	require.NoError(t, err)
+
+	return authority
+}
+
+func TestAuthorityDecryptsPKIEnvelope(t *testing.T) {
+	ca, err := minica.New(minica.WithGetSignerFunc(func() (crypto.Signer, error) {
+		return rsa.GenerateKey(rand.Reader, 2048)
+	}))
+	require.NoError(t, err)
+
+	authority := newTestAuthority(t, ca)
+	prov, err := authority.LoadProvisionerByName("scep")
+	require.NoError(t, err)
+
+	scepProv := prov.(*provisioner.SCEP)
+	ctx := NewProvisionerContext(t.Context(), scepProv)
+
+	signer, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+
+	csr, err := x509util.CreateCertificateRequest("test", []string{"test.example.com"}, signer)
+	require.NoError(t, err)
+
+	t.Run("ok", func(t *testing.T) {
+		msg := createPKIMessage(t, signer, csr, ca.Intermediate, nil)
+		err := authority.DecryptPKIEnvelope(ctx, msg)
+		assert.NoError(t, err)
+	})
+
+	t.Run("fail-parsing-pkcs7", func(t *testing.T) {
+		msg := &PKIMessage{P7: &pkcs7.PKCS7{Content: []byte("fake-content")}}
+		err := authority.DecryptPKIEnvelope(ctx, msg)
+		assert.ErrorContains(t, err, "failed parsing pkcs7 content: ber2der:")
+	})
+
+	t.Run("fail-decrypting-pkcs7", func(t *testing.T) {
+		msg := createPKIMessage(t, signer, csr, ca.Root, nil) // invalid recipient; can't decrypt against this cert
+		err := authority.DecryptPKIEnvelope(ctx, msg)
+		assert.EqualError(t, err, "failed processing pkcs7 message")
+	})
+
+	t.Run("fail-parsing-csr", func(t *testing.T) {
+		msg := createPKIMessage(t, signer, csr, ca.Intermediate, func(cr *x509.CertificateRequest) {
+			cr.Raw = []byte("invalid-csr-bytes") // invalid raw CSR bytes
+		})
+
+		err = authority.DecryptPKIEnvelope(ctx, msg)
+		assert.EqualError(t, err, "failed processing pkcs7 message")
+	})
+
+	t.Run("fail-invalid-signature-csr", func(t *testing.T) {
+		msg := createPKIMessage(t, signer, csr, ca.Intermediate, func(cr *x509.CertificateRequest) {
+			cr.Raw[len(csr.Raw)-1] += 1 // invalidate the signature
+		})
+
+		err = authority.DecryptPKIEnvelope(ctx, msg)
+		assert.EqualError(t, err, "failed processing pkcs7 message")
+	})
+
+	t.Run("fail-parse-challenge", func(t *testing.T) {
+		msg := createPKIMessage(t, signer, csr, ca.Intermediate, func(cr *x509.CertificateRequest) {
+			hashFunc := crypto.SHA256
+			sigAlgo := pkix.AlgorithmIdentifier{
+				Algorithm:  oidSignatureSHA256WithRSA,
+				Parameters: asn1NullRawValue,
+			}
+			der, err := addInvalidChallenge(rand.Reader, hashFunc, sigAlgo, cr.Raw, signer)
+			require.NoError(t, err)
+			patched, err := x509.ParseCertificateRequest(der)
+			require.NoError(t, err)
+			*cr = *patched
+		})
+
+		err = authority.DecryptPKIEnvelope(ctx, msg)
+		assert.EqualError(t, err, "failed processing pkcs7 message")
+	})
+
+	t.Run("fail-invalid-message-type", func(t *testing.T) {
+		msg := createPKIMessage(t, signer, csr, ca.Intermediate, nil)
+		msg.MessageType = scep.CertRep
+
+		err = authority.DecryptPKIEnvelope(ctx, msg)
+		assert.EqualError(t, err, "invalid message type: CertRep (3)")
+	})
+
+	t.Run("message-type-rejected-before-decrypt", func(t *testing.T) {
+		msg := createPKIMessage(t, signer, csr, ca.Intermediate, nil)
+		msg.MessageType = scep.CertRep
+		err := authority.DecryptPKIEnvelope(ctx, msg)
+		assert.EqualError(t, err, "invalid message type: CertRep (3)")
+
+		msg = createPKIMessage(t, signer, csr, ca.Root, nil) // wrong recipient; won't decrypt
+		msg.MessageType = scep.CertRep
+		err = authority.DecryptPKIEnvelope(ctx, msg)
+		assert.EqualError(t, err, "invalid message type: CertRep (3)")
+	})
+}
+
+func createPKIMessage(t *testing.T, signer crypto.Signer, csr *x509.CertificateRequest, recipient *x509.Certificate, csrModifier func(csr *x509.CertificateRequest)) *PKIMessage {
+	t.Helper()
+
+	tmpl := &x509.Certificate{
+		Subject:        csr.Subject,
+		PublicKey:      signer.Public(),
+		SerialNumber:   big.NewInt(1),
+		NotBefore:      time.Now().Add(-1 * time.Hour),
+		NotAfter:       time.Now().Add(1 * time.Hour),
+		DNSNames:       csr.DNSNames,
+		IPAddresses:    csr.IPAddresses,
+		EmailAddresses: csr.EmailAddresses,
+		URIs:           csr.URIs,
+	}
+
+	selfSigned, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, signer.Public(), signer)
+	require.NoError(t, err)
+
+	selfSignedCertificate, err := x509.ParseCertificate(selfSigned)
+	require.NoError(t, err)
+
+	csrTmpl := &scepx509util.CertificateRequest{
+		CertificateRequest: *csr,
+		ChallengePassword:  "the-secret-challenge",
+	}
+
+	newCSR, err := scepx509util.CreateCertificateRequest(rand.Reader, csrTmpl, signer)
+	require.NoError(t, err)
+
+	cr, err := x509.ParseCertificateRequest(newCSR)
+	require.NoError(t, err)
+
+	if csrModifier != nil {
+		csrModifier(cr)
+	}
+
+	msgTmpl := &scep.PKIMessage{
+		TransactionID: "test-1",
+		MessageType:   scep.PKCSReq,
+		SenderNonce:   []byte("test-nonce-1"),
+		Recipients:    []*x509.Certificate{recipient},
+		SignerCert:    selfSignedCertificate,
+		SignerKey:     signer,
+	}
+
+	pkiMsg, err := scep.NewCSRRequest(cr, msgTmpl)
+	require.NoError(t, err)
+
+	microMsg, err := scep.ParsePKIMessage(pkiMsg.Raw)
+	require.NoError(t, err)
+
+	p7, err := pkcs7.Parse(microMsg.Raw)
+	require.NoError(t, err)
+
+	msg := &PKIMessage{
+		TransactionID: microMsg.TransactionID,
+		MessageType:   microMsg.MessageType,
+		SenderNonce:   microMsg.SenderNonce,
+		Raw:           microMsg.Raw,
+		P7:            p7,
+	}
+
+	return msg
+}
+
+func TestPKCS7ProcessingError(t *testing.T) {
+	err := &pkcs7ProcessingError{cause: errors.New("the cause")}
+
+	assert.EqualError(t, err, "failed processing pkcs7 message")
+	assert.EqualError(t, err.Unwrap(), "the cause")
+}
+
+type invalidPasswordChallengeAttribute struct {
+	Type  asn1.ObjectIdentifier
+	Value []int `asn1:"set"` // in a valid attribute, this would be a string slice
+}
+
+// addInvalidChallenge takes a raw CSR created by x509.CreateCertificateRequest,
+// adds an invalid passwordChallengeAttribute and re-signs the raw CSR bytes.
+//
+// This function was adapted from github.com/smallstep/scep/x509util/x509util.go
+func addInvalidChallenge(
+	reader io.Reader,
+	hashFunc crypto.Hash,
+	sigAlgo pkix.AlgorithmIdentifier,
+	derBytes []byte,
+	key crypto.Signer,
+) (csr []byte, err error) {
+	var req certificateRequest
+	rest, err := asn1.Unmarshal(derBytes, &req)
+	if err != nil {
+		return nil, err
+	} else if len(rest) != 0 {
+		err = asn1.SyntaxError{Msg: "trailing data"}
+		return nil, err
+	}
+
+	passwordAttribute := invalidPasswordChallengeAttribute{
+		Type:  oidChallengePassword,
+		Value: []int{-1}, // invalid challenge attribute value
+	}
+	b, err := asn1.Marshal(passwordAttribute)
+	if err != nil {
+		return nil, err
+	}
+
+	var rawAttribute asn1.RawValue
+	rest, err = asn1.Unmarshal(b, &rawAttribute)
+	if err != nil {
+		return nil, err
+	} else if len(rest) != 0 {
+		err = asn1.SyntaxError{Msg: "trailing data"}
+		return nil, err
+	}
+
+	// append attribute
+	req.TBSCSR.RawAttributes = append(req.TBSCSR.RawAttributes, rawAttribute)
+
+	// recreate request
+	tbsCSR := tbsCertificateRequest{
+		Version:       0,
+		Subject:       req.TBSCSR.Subject,
+		PublicKey:     req.TBSCSR.PublicKey,
+		RawAttributes: req.TBSCSR.RawAttributes,
+	}
+
+	tbsCSRContents, err := asn1.Marshal(tbsCSR)
+	if err != nil {
+		return nil, err
+	}
+	tbsCSR.Raw = tbsCSRContents
+
+	h := hashFunc.New()
+	if _, err := h.Write(tbsCSRContents); err != nil {
+		return nil, err
+	}
+
+	var signature []byte
+	signature, err = key.Sign(reader, h.Sum(nil), hashFunc)
+	if err != nil {
+		return nil, err
+	}
+
+	return asn1.Marshal(certificateRequest{
+		TBSCSR:             tbsCSR,
+		SignatureAlgorithm: sigAlgo,
+		SignatureValue: asn1.BitString{
+			Bytes:     signature,
+			BitLength: len(signature) * 8,
+		},
+	})
+}
+
+var (
+	oidSignatureSHA256WithRSA = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 1, 11}
+	oidChallengePassword      = asn1.ObjectIdentifier{1, 2, 840, 113549, 1, 9, 7}
+	asn1NullRawValue          = asn1.RawValue{
+		Tag: 5, /* ASN.1 NULL */
+	}
+)
+
+type publicKeyInfo struct {
+	Raw       asn1.RawContent
+	Algorithm pkix.AlgorithmIdentifier
+	PublicKey asn1.BitString
+}
+type tbsCertificateRequest struct {
+	Raw           asn1.RawContent
+	Version       int
+	Subject       asn1.RawValue
+	PublicKey     publicKeyInfo
+	RawAttributes []asn1.RawValue `asn1:"tag:0"`
+}
+type certificateRequest struct {
+	Raw                asn1.RawContent
+	TBSCSR             tbsCertificateRequest
+	SignatureAlgorithm pkix.AlgorithmIdentifier
+	SignatureValue     asn1.BitString
+}
+
+func TestDecrypt(t *testing.T) {
+	ca, err := minica.New(minica.WithGetSignerFunc(func() (crypto.Signer, error) {
+		return rsa.GenerateKey(rand.Reader, 2048)
+	}))
+	require.NoError(t, err)
+
+	authority := newTestAuthority(t, ca)
+	prov, err := authority.LoadProvisionerByName("scep")
+	require.NoError(t, err)
+
+	scepProv := prov.(*provisioner.SCEP)
+	cert, decrypter := scepProv.GetDecrypter()
+
+	t.Run("ok", func(t *testing.T) {
+		encrypted, err := pkcs7.Encrypt([]byte("content"), []*x509.Certificate{cert})
+		require.NoError(t, err)
+
+		p7, err := pkcs7.Parse(encrypted)
+		require.NoError(t, err)
+
+		data, err := decrypt(p7, cert, decrypter)
+		assert.NoError(t, err)
+		assert.Equal(t, []byte("content"), data)
+	})
+
+	t.Run("recover-panic", func(t *testing.T) {
+		data, err := decrypt(nil, cert, decrypter)
+		assert.EqualError(t, err, "decryption error")
+		assert.Empty(t, data)
+	})
 }
