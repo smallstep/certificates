@@ -73,9 +73,7 @@ jobs:
       contents: read
     uses: smallstep/workflows/.github/workflows/docker-buildx-push.yml@main
     with:
-      # linux/386 is temporarily disabled because pkcs11-go fails to build for it.
-      # TODO: re-enable once is fixed.
-      platforms: linux/amd64,linux/arm,linux/arm64
+      platforms: linux/amd64,linux/386,linux/arm,linux/arm64
       tags: ${{ needs.release_metadata.outputs.docker_tags }}
       docker_image: smallstep/step-ca
       docker_file: docker/Dockerfile
