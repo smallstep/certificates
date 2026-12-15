@@ -51,7 +51,9 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 - `--resolver` now accepts an address without a port and uses port 53. Before,
   an address without a port caused all DNS queries to fail with
   `missing port in address` (smallstep/certificates#2818)
-- Initialize new CAs with P-384 keys instead of P-256 by default (smallstep/certificates#2872)
+- Initialize new CAs with ECDSA P-384 root, intermediate and SSH signing keys
+  instead of P-256 by default. `pki.WithSignatureAlgorithm` selects another
+  algorithm (smallstep/certificates#2872)
 - Log the underlying error when SCEP challenge validation fails, instead of
   only "failed validating challenge password" (smallstep/certificates#2845)
 
@@ -81,6 +83,9 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 - Redact the path and query of webhook URLs from transport errors, so tokens in
   a webhook URL no longer leak into logs (smallstep/certificates#2846)
+- Update go-jose to v4.1.6 or newer to fix a denial of service when parsing
+  JWKs that contain RSA keys, which unauthenticated ACME clients can send
+  (GHSA-mgcc-cww5-fp2q, smallstep/certificates#2844)
 
 ## [0.30.2] - 2026-03-22
 
