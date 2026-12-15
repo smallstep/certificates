@@ -186,56 +186,81 @@ func (a *Authority) GetCACertificates(ctx context.Context) (certs []*x509.Certif
 	return certs, nil
 }
 
+type pkcs7ProcessingError struct {
+	cause error
+}
+
+func (e *pkcs7ProcessingError) Error() string {
+	return "failed processing pkcs7 message"
+}
+
+func (e *pkcs7ProcessingError) Unwrap() error {
+	return e.cause
+}
+
 // DecryptPKIEnvelope decrypts an enveloped message
 func (a *Authority) DecryptPKIEnvelope(ctx context.Context, msg *PKIMessage) error {
-	p7c, err := pkcs7.Parse(msg.P7.Content)
-	if err != nil {
-		return fmt.Errorf("error parsing pkcs7 content: %w", err)
-	}
-
 	cert, decrypter, err := a.selectDecrypter(ctx)
 	if err != nil {
 		return fmt.Errorf("failed selecting decrypter: %w", err)
 	}
 
-	envelope, err := p7c.Decrypt(cert, decrypter)
+	p7c, err := pkcs7.Parse(msg.P7.Content)
 	if err != nil {
-		return fmt.Errorf("error decrypting encrypted pkcs7 content: %w", err)
+		return fmt.Errorf("failed parsing pkcs7 content: %w", err)
 	}
 
-	msg.pkiEnvelope = envelope
-
+	// return early on unexpected message types
 	switch msg.MessageType {
-	case smallscep.CertRep:
-		certs, err := smallscep.CACerts(msg.pkiEnvelope)
-		if err != nil {
-			return fmt.Errorf("error extracting CA certs from pkcs7 degenerate data: %w", err)
-		}
-		msg.CertRepMessage.Certificate = certs[0]
-		return nil
 	case smallscep.PKCSReq, smallscep.RenewalReq:
-		csr, err := x509.ParseCertificateRequest(msg.pkiEnvelope)
-		if err != nil {
-			return fmt.Errorf("parse CSR from pkiEnvelope: %w", err)
-		}
-		if err := csr.CheckSignature(); err != nil {
-			return fmt.Errorf("invalid CSR signature; %w", err)
-		}
-		// extract the challenge password
-		cp, err := smallscepx509util.ParseChallengePassword(msg.pkiEnvelope)
-		if err != nil {
-			return fmt.Errorf("parse challenge password in pkiEnvelope: %w", err)
-		}
-		msg.CSRReqMessage = &smallscep.CSRReqMessage{
-			RawDecrypted:      msg.pkiEnvelope,
-			CSR:               csr,
-			ChallengePassword: cp,
-		}
-		return nil
 	default:
-		// this is for e.g. GetCRL, GetCert and CertPoll
-		return errors.New("not implemented")
+		return fmt.Errorf("invalid message type: %s", msg.MessageType)
 	}
+
+	data, err := decrypt(p7c, cert, decrypter)
+	if err != nil {
+		return &pkcs7ProcessingError{cause: fmt.Errorf("error decrypting encrypted pkcs7 content: %w", err)}
+	}
+
+	msg.pkiEnvelope = data
+
+	csr, err := x509.ParseCertificateRequest(msg.pkiEnvelope)
+	if err != nil {
+		return &pkcs7ProcessingError{cause: fmt.Errorf("parse CSR from pkiEnvelope: %w", err)}
+	}
+	if err := csr.CheckSignature(); err != nil {
+		return &pkcs7ProcessingError{cause: fmt.Errorf("invalid CSR signature: %w", err)}
+	}
+
+	// extract the challenge password
+	cp, err := smallscepx509util.ParseChallengePassword(msg.pkiEnvelope)
+	if err != nil {
+		return &pkcs7ProcessingError{cause: fmt.Errorf("parse challenge password in pkiEnvelope: %w", err)}
+	}
+	msg.CSRReqMessage = &smallscep.CSRReqMessage{
+		RawDecrypted:      msg.pkiEnvelope,
+		CSR:               csr,
+		ChallengePassword: cp,
+	}
+
+	return nil
+}
+
+var errDecryption = errors.New("decryption error")
+
+func decrypt(p7 *pkcs7.PKCS7, cert *x509.Certificate, decrypter crypto.Decrypter) (data []byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = errDecryption
+		}
+	}()
+
+	data, err = p7.Decrypt(cert, decrypter)
+	if err != nil {
+		return nil, err
+	}
+
+	return data, nil
 }
 
 // SignCSR creates an x509.Certificate based on a CSR template and Cert Authority credentials
@@ -247,14 +272,6 @@ func (a *Authority) SignCSR(ctx context.Context, csr *x509.CertificateRequest, m
 	// the implementation after the one in the ACME authority. Requires storage, etc.
 
 	p := provisionerFromContext(ctx)
-
-	// check if CSRReqMessage has already been decrypted
-	if msg.CSRReqMessage.CSR == nil {
-		if err := a.DecryptPKIEnvelope(ctx, msg); err != nil {
-			return nil, err
-		}
-		csr = msg.CSRReqMessage.CSR
-	}
 
 	// Template data
 	sans := []string{}
