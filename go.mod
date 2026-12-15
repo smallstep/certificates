@@ -33,8 +33,8 @@ require (
 	github.com/smallstep/go-attestation v0.4.4-0.20260814222900-a849f4e2cd68
 	github.com/smallstep/linkedca v0.26.0
 	github.com/smallstep/nosql v0.8.0
-	github.com/smallstep/pkcs7 v0.2.3
-	github.com/smallstep/scep v0.1.0
+	github.com/smallstep/pkcs7 v0.3.0
+	github.com/smallstep/scep v0.2.0
 	github.com/stretchr/testify v1.12.1
 	github.com/urfave/cli v1.22.17
 	go.step.sm/crypto v0.95.0
