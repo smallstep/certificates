@@ -752,8 +752,9 @@ func generateToken(sub, iss, aud, email string, sans []string, iat time.Time, jw
 
 	claims := struct {
 		jose.Claims
-		Email string   `json:"email"`
-		SANS  []string `json:"sans"`
+		Email         string   `json:"email"`
+		EmailVerified bool     `json:"email_verified"`
+		SANS          []string `json:"sans"`
 	}{
 		Claims: jose.Claims{
 			ID:        id,
@@ -764,8 +765,9 @@ func generateToken(sub, iss, aud, email string, sans []string, iat time.Time, jw
 			Expiry:    jose.NewNumericDate(iat.Add(5 * time.Minute)),
 			Audience:  []string{aud},
 		},
-		Email: email,
-		SANS:  sans,
+		Email:         email,
+		EmailVerified: true,
+		SANS:          sans,
 	}
 	return jose.Signed(sig).Claims(claims).Serialize()
 }

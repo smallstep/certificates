@@ -306,8 +306,28 @@ func TestOIDC_AuthorizeSign(t *testing.T) {
 	// Admin email not in domains
 	okAdmin, err := generateToken("subject", "the-issuer", p3.ClientID, "root@example.com", []string{"test.smallstep.com"}, time.Now(), &keys.Keys[0])
 	assert.FatalError(t, err)
+	// With authorize party
+	okAzp, err := generateCustomToken("subject", "the-issuer", p3.ClientID, &keys.Keys[0], nil, map[string]any{
+		"email":          "root@example.com",
+		"email_verified": true,
+		"azp":            p3.ClientID,
+	})
+	assert.FatalError(t, err)
 	// No email
 	noEmail, err := generateToken("subject", "the-issuer", p3.ClientID, "", []string{}, time.Now(), &keys.Keys[0])
+	assert.FatalError(t, err)
+	// Email not verified
+	noVerified, err := generateCustomToken("subject", "the-issuer", p3.ClientID, &keys.Keys[0], nil, map[string]any{
+		"email":          "root@example.com",
+		"email_verified": false,
+	})
+	assert.FatalError(t, err)
+	// Bad authorize party
+	badAzp, err := generateCustomToken("subject", "the-issuer", p3.ClientID, &keys.Keys[0], nil, map[string]any{
+		"email":          "root@example.com",
+		"email_verified": true,
+		"azp":            "bad-azp",
+	})
 	assert.FatalError(t, err)
 
 	type args struct {
@@ -322,7 +342,10 @@ func TestOIDC_AuthorizeSign(t *testing.T) {
 	}{
 		{"ok1", p1, args{t1}, http.StatusOK, false},
 		{"admin", p3, args{okAdmin}, http.StatusOK, false},
+		{"azp", p3, args{okAzp}, http.StatusOK, false},
 		{"no-email", p3, args{noEmail}, http.StatusOK, false},
+		{"no-verified", p3, args{noVerified}, http.StatusUnauthorized, true},
+		{"bad-azp", p3, args{badAzp}, http.StatusUnauthorized, true},
 		{"bad-token", p3, args{"foobar"}, http.StatusUnauthorized, true},
 	}
 	for _, tt := range tests {
@@ -744,9 +767,10 @@ func Test_openIDPayload_IsAdmin(t *testing.T) {
 		{"ok email", fields{"admin@smallstep.com", nil}, args{[]string{"admin@smallstep.com"}}, true},
 		{"ok email multiple", fields{"admin@smallstep.com", []string{"admin", "eng"}}, args{[]string{"eng@smallstep.com", "admin@smallstep.com"}}, true},
 		{"ok email sanitized", fields{"admin@Smallstep.com", nil}, args{[]string{"admin@smallStep.com"}}, true},
-		{"ok group", fields{"", []string{"admin"}}, args{[]string{"admin"}}, true},
+		{"ok group", fields{"admin@smallstep.com", []string{"admin"}}, args{[]string{"admin"}}, true},
 		{"ok group multiple", fields{"admin@smallstep.com", []string{"engineering", "admin"}}, args{[]string{"admin"}}, true},
 		{"fail missing", fields{"eng@smallstep.com", []string{"admin"}}, args{[]string{"admin@smallstep.com"}}, false},
+		{"fail empty email", fields{"", []string{"admin"}}, args{[]string{"admin"}}, false},
 		{"fail email letter case", fields{"Admin@smallstep.com", []string{}}, args{[]string{"admin@smallstep.com"}}, false},
 		{"fail group letter case", fields{"", []string{"Admin"}}, args{[]string{"admin"}}, false},
 	}
