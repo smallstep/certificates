@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -47,6 +48,27 @@ func equivalentSpellings(t *testing.T, token string) map[string]spellingTestCase
 		"padded header":       {header + "=." + payload + "." + signature, true},
 		"padded payload":      {header + "." + payload + "==." + signature, true},
 		"padded signature":    {header + "." + payload + "." + signature + "=", true},
+
+		// The parser converts the JWS JSON serialization to the compact form.
+		// JSON allows endless spellings of the same object.
+		"flattened JSON": {fmt.Sprintf(`{"protected":%q,"payload":%q,"signature":%q}`,
+			header, payload, signature), false},
+		"general JSON": {fmt.Sprintf(`{"payload":%q,"signatures":[{"protected":%q,"signature":%q}]}`,
+			payload, header, signature), false},
+		"JSON with extra members": {fmt.Sprintf(`{"x":1,"protected":%q,"payload":%q,"signature":%q,"y":[true]}`,
+			header, payload, signature), false},
+		"JSON with whitespace": {fmt.Sprintf("{\n  \"protected\": %q,\n  \"payload\": %q,\n  \"signature\": %q\n}",
+			header, payload, signature), false},
+		"JSON with escaped characters": {fmt.Sprintf(`{"protected":"\u00%x%s","payload":%q,"signature":%q,"header":null}`,
+			header[0], header[1:], payload, signature), false},
+		"JSON with case-folded keys": {fmt.Sprintf(`{"PROTECTED":%q,"Payload":%q,"signaturE":%q}`,
+			header, payload, signature), false},
+		// With one entry in "signatures", top-level members are ignored. The
+		// reuse key must come from the same segments that were verified.
+		"general JSON with decoy members": {fmt.Sprintf(`{"protected":"ZGVjb3k","signature":"ZGVjb3k","payload":%q,"signatures":[{"protected":%q,"signature":%q}]}`,
+			payload, header, signature), false},
+		"JSON with unprotected header": {fmt.Sprintf(`{"protected":%q,"header":{"kid":"x"},"payload":%q,"signature":%q}`,
+			header, payload, signature), true},
 	}
 
 	// The final base64url character of each segment carries unused bits that
