@@ -44,9 +44,59 @@ import (
 	"github.com/smallstep/certificates/server"
 )
 
-// maxRequestBodySize is the maximum size of a request body. It must not be
-// lower than the limit enforced by the SCEP API.
-const maxRequestBodySize = 2 << 20 // 2 MiB
+const (
+	// maxRequestBodySize is the maximum size of a request body. It must not be
+	// lower than the limit enforced by the SCEP API.
+	maxRequestBodySize = 2 << 20 // 2 MiB
+
+	// maxAdminRequestBodySize is the maximum size of a request body sent to
+	// the admin API. Provisioners can include inline templates, root bundles,
+	// and SCEP decrypter certificates and keys, so the limit is higher than
+	// for the rest of the API. Admin requests are authorized using the token
+	// in the Authorization header before the body is read.
+	maxAdminRequestBodySize = 8 << 20 // 8 MiB
+
+	// adminPathPrefix is the path where the admin API is mounted.
+	adminPathPrefix = "/admin"
+)
+
+// newRouters returns the routers for the HTTPS and HTTP servers with the
+// middlewares common to all routes.
+func newRouters() (mux, insecureMux *chi.Mux) {
+	mux = chi.NewRouter()
+	insecureMux = chi.NewRouter()
+
+	// Add HEAD and body limit middlewares. The admin API is only served by
+	// mux, so insecureMux always uses maxRequestBodySize.
+	mux.Use(middleware.GetHead, limitRequestBody)
+	insecureMux.Use(middleware.GetHead, func(next http.Handler) http.Handler {
+		return http.MaxBytesHandler(next, maxRequestBodySize)
+	})
+
+	return mux, insecureMux
+}
+
+// limitRequestBody is a middleware that limits the size of the request body.
+// Requests to the admin API use maxAdminRequestBodySize, the rest use
+// maxRequestBodySize. The path is matched against r.URL.RawPath, or
+// r.URL.Path if it is empty, the same path chi uses for routing, and which chi
+// does not change when routing to a sub-router. The middleware must be applied
+// to the router that mounts the admin API at /admin, or to one above it.
+func limitRequestBody(next http.Handler) http.Handler {
+	defaultHandler := http.MaxBytesHandler(next, maxRequestBodySize)
+	adminHandler := http.MaxBytesHandler(next, maxAdminRequestBodySize)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.RawPath
+		if p == "" {
+			p = r.URL.Path
+		}
+		if p == adminPathPrefix || strings.HasPrefix(p, adminPathPrefix+"/") {
+			adminHandler.ServeHTTP(w, r)
+			return
+		}
+		defaultHandler.ServeHTTP(w, r)
+	})
+}
 
 type options struct {
 	configFile      string
@@ -232,20 +282,9 @@ func (ca *CA) Init(cfg *config.Config) (*CA, error) {
 	webhookTransport.TLSClientConfig = clientTLSConfig
 
 	// Using chi as the main router
-	mux := chi.NewRouter()
+	mux, insecureMux := newRouters()
 	handler := http.Handler(mux)
-
-	insecureMux := chi.NewRouter()
 	insecureHandler := http.Handler(insecureMux)
-
-	// Limit the size of the request bodies.
-	limitBody := func(next http.Handler) http.Handler {
-		return http.MaxBytesHandler(next, maxRequestBodySize)
-	}
-
-	// Add HEAD and body limit middlewares
-	mux.Use(middleware.GetHead, limitBody)
-	insecureMux.Use(middleware.GetHead, limitBody)
 
 	// Add regular CA api endpoints in / and /1.0
 	api.Route(mux)
@@ -297,7 +336,7 @@ func (ca *CA) Init(cfg *config.Config) (*CA, error) {
 			acmeAdminResponder := adminAPI.NewACMEAdminResponder()
 			policyAdminResponder := adminAPI.NewPolicyAdminResponder()
 			webhookAdminResponder := adminAPI.NewWebhookAdminResponder()
-			mux.Route("/admin", func(r chi.Router) {
+			mux.Route(adminPathPrefix, func(r chi.Router) {
 				adminAPI.Route(
 					r,
 					adminAPI.WithACMEResponder(acmeAdminResponder),

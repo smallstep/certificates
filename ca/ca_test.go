@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/pkg/errors"
 	"github.com/smallstep/assert"
 	"github.com/smallstep/certificates/api"
@@ -599,6 +601,62 @@ func TestCAMaxRequestBodySize(t *testing.T) {
 			ctx := authority.NewContext(context.Background(), ca.auth)
 			ca.srv.Handler.ServeHTTP(rr, rq.WithContext(ctx))
 			assert.Equals(t, rr.Code, tt.status)
+		})
+	}
+}
+
+func TestLimitRequestBody(t *testing.T) {
+	// probe reads the body and reports the limit that was exceeded, if any.
+	probe := func(w http.ResponseWriter, r *http.Request) {
+		_, err := io.Copy(io.Discard, r.Body)
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			fmt.Fprint(w, mbe.Limit)
+		}
+	}
+
+	// Use the routers used by the CA, mounting the probe the same way the
+	// APIs are mounted.
+	mux, insecureMux := newRouters()
+	mux.Post("/sign", probe)
+	mux.Post("/administrator", probe)
+	mux.Post("/%61dmin/provisioners", probe)
+	mux.Route(adminPathPrefix, func(r chi.Router) {
+		r.Post("/", probe)
+		r.Post("/provisioners", probe)
+	})
+	insecureMux.Post("/admin/provisioners", probe)
+
+	tests := []struct {
+		name    string
+		handler http.Handler
+		path    string
+		size    int
+		limit   int // 0 if the body is within the limit
+	}{
+		{"ok at limit", mux, "/sign", maxRequestBodySize, 0},
+		{"fail over limit", mux, "/sign", maxRequestBodySize + 1, maxRequestBodySize},
+		{"fail over limit prefix", mux, "/administrator", maxRequestBodySize + 1, maxRequestBodySize},
+		{"fail encoded admin prefix over default limit", mux, "/%61dmin/provisioners", maxRequestBodySize + 1, maxRequestBodySize},
+		{"ok admin over default limit", mux, "/admin/provisioners", maxRequestBodySize + 1, 0},
+		{"ok admin at limit", mux, "/admin/provisioners", maxAdminRequestBodySize, 0},
+		{"fail admin over limit", mux, "/admin/provisioners", maxAdminRequestBodySize + 1, maxAdminRequestBodySize},
+		{"fail admin root over limit", mux, "/admin", maxAdminRequestBodySize + 1, maxAdminRequestBodySize},
+		{"fail insecure admin over default limit", insecureMux, "/admin/provisioners", maxRequestBodySize + 1, maxRequestBodySize},
+	}
+	buf := make([]byte, maxAdminRequestBodySize+1)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rq := httptest.NewRequest("POST", tt.path, bytes.NewReader(buf[:tt.size]))
+			rr := httptest.NewRecorder()
+			tt.handler.ServeHTTP(rr, rq)
+			if tt.limit == 0 {
+				assert.Equals(t, http.StatusOK, rr.Code)
+				return
+			}
+			assert.Equals(t, http.StatusRequestEntityTooLarge, rr.Code)
+			assert.Equals(t, fmt.Sprint(tt.limit), rr.Body.String())
 		})
 	}
 }
