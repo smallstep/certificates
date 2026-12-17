@@ -180,6 +180,7 @@ func mustAttestAndroid(t *testing.T, keyAuthorization string) ([]byte, *x509.Cer
 		AttStatement: map[string]any{
 			"x5c": []any{leaf.Raw, ca.Intermediate.Raw, ca.Root.Raw},
 			"sig": sig,
+			"alg": coseAlgES256,
 		},
 	})
 	require.NoError(t, err)
@@ -271,7 +272,7 @@ func mustAttestYubikey(t *testing.T, _, keyAuthorization string, serial int) ([]
 		Format: "step",
 		AttStatement: map[string]any{
 			"x5c": []any{leaf.Raw, ca.Intermediate.Raw},
-			"alg": -7,
+			"alg": int64(-7),
 			"sig": cborSig,
 		},
 	})
@@ -291,17 +292,40 @@ type stepManagedDevice struct {
 	DeviceID string
 }
 
-func mustAttestStepManagedDeviceID(t *testing.T, _, keyAuthorization, serialNumber string) ([]byte, *x509.Certificate, *x509.Certificate) {
+func mustAttestStepManagedDeviceID(t *testing.T, curve elliptic.Curve, _, keyAuthorization, serialNumber string) ([]byte, *x509.Certificate, *x509.Certificate) {
 	t.Helper()
 
 	ca, err := minica.New()
 	require.NoError(t, err)
 
-	keyAuthSum := sha256.Sum256([]byte(keyAuthorization))
+	var (
+		hash      crypto.Hash
+		algorithm coseAlgorithmIdentifier
+	)
+	switch curve {
+	case elliptic.P224(): // not supported
+		hash = crypto.SHA224
+		algorithm = -1
+	case elliptic.P256():
+		hash = crypto.SHA256
+		algorithm = coseAlgES256
+	case elliptic.P384():
+		hash = crypto.SHA384
+		algorithm = coseAlgES384
+	case elliptic.P521():
+		hash = crypto.SHA512
+		algorithm = coseAlgES512
+	default:
+		t.Fatalf("unsupported elliptic curve %s", curve.Params().Name)
+	}
 
-	signer, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	h := hash.New()
+	h.Write([]byte(keyAuthorization))
+	keyAuthSum := h.Sum(nil)
+
+	signer, err := ecdsa.GenerateKey(curve, rand.Reader)
 	require.NoError(t, err)
-	sig, err := signer.Sign(rand.Reader, keyAuthSum[:], crypto.SHA256)
+	sig, err := signer.Sign(rand.Reader, keyAuthSum, hash)
 	require.NoError(t, err)
 	cborSig, err := cbor.Marshal(sig)
 	require.NoError(t, err)
@@ -325,7 +349,7 @@ func mustAttestStepManagedDeviceID(t *testing.T, _, keyAuthorization, serialNumb
 		Format: "step",
 		AttStatement: map[string]any{
 			"x5c": []any{leaf.Raw, ca.Intermediate.Raw},
-			"alg": -7,
+			"alg": algorithm,
 			"sig": cborSig,
 		},
 	})
@@ -3721,7 +3745,7 @@ func Test_doStepAttestationFormat(t *testing.T) {
 			Format: "step",
 			AttStatement: map[string]any{
 				"x5c": []any{leaf.Raw, ca.Intermediate.Raw},
-				"alg": -7,
+				"alg": int64(-7),
 				"sig": cborSig,
 			},
 		}}, &stepAttestationData{
@@ -3733,7 +3757,7 @@ func Test_doStepAttestationFormat(t *testing.T) {
 			Format: "step",
 			AttStatement: map[string]any{
 				"x5c": []any{leafWithStepManagedDeviceID.Raw, ca.Intermediate.Raw},
-				"alg": -7,
+				"alg": int64(-7),
 				"sig": cborSig,
 			},
 		}}, &stepAttestationData{
@@ -3741,11 +3765,19 @@ func Test_doStepAttestationFormat(t *testing.T) {
 			Certificate:  leafWithStepManagedDeviceID,
 			Fingerprint:  fingerprint,
 		}, false},
+		{"fail alg does not match", args{ctx, mustAttestationProvisioner(t, caRoot), &Challenge{Token: "token"}, jwk, &attestationObject{
+			Format: "step",
+			AttStatement: map[string]any{
+				"x5c": []any{leaf.Raw, ca.Intermediate.Raw},
+				"alg": int64(-35), // ES384
+				"sig": cborSig,
+			},
+		}}, nil, true},
 		{"fail yubico issuer", args{ctx, mustAttestationProvisioner(t, nil), &Challenge{Token: "token"}, jwk, &attestationObject{
 			Format: "step",
 			AttStatement: map[string]any{
 				"x5c": []any{leaf.Raw, ca.Intermediate.Raw},
-				"alg": -7,
+				"alg": int64(-7),
 				"sig": cborSig,
 			},
 		}}, nil, true},
@@ -3753,7 +3785,7 @@ func Test_doStepAttestationFormat(t *testing.T) {
 			Format: "step",
 			AttStatement: map[string]any{
 				"x5c": [][]byte{leaf.Raw, ca.Intermediate.Raw},
-				"alg": -7,
+				"alg": int64(-7),
 				"sig": cborSig,
 			},
 		}}, nil, true},
@@ -3761,7 +3793,7 @@ func Test_doStepAttestationFormat(t *testing.T) {
 			Format: "step",
 			AttStatement: map[string]any{
 				"x5c": []any{},
-				"alg": -7,
+				"alg": int64(-7),
 				"sig": cborSig,
 			},
 		}}, nil, true},
@@ -3769,7 +3801,7 @@ func Test_doStepAttestationFormat(t *testing.T) {
 			Format: "step",
 			AttStatement: map[string]any{
 				"x5c": []any{"leaf", ca.Intermediate.Raw},
-				"alg": -7,
+				"alg": int64(-7),
 				"sig": cborSig,
 			},
 		}}, nil, true},
@@ -3777,7 +3809,7 @@ func Test_doStepAttestationFormat(t *testing.T) {
 			Format: "step",
 			AttStatement: map[string]any{
 				"x5c": []any{leaf.Raw[:100], ca.Intermediate.Raw},
-				"alg": -7,
+				"alg": int64(-7),
 				"sig": cborSig,
 			},
 		}}, nil, true},
@@ -3785,7 +3817,7 @@ func Test_doStepAttestationFormat(t *testing.T) {
 			Format: "step",
 			AttStatement: map[string]any{
 				"x5c": []any{leaf.Raw, "intermediate"},
-				"alg": -7,
+				"alg": int64(-7),
 				"sig": cborSig,
 			},
 		}}, nil, true},
@@ -3793,7 +3825,7 @@ func Test_doStepAttestationFormat(t *testing.T) {
 			Format: "step",
 			AttStatement: map[string]any{
 				"x5c": []any{leaf.Raw, ca.Intermediate.Raw[:100]},
-				"alg": -7,
+				"alg": int64(-7),
 				"sig": cborSig,
 			},
 		}}, nil, true},
@@ -3801,7 +3833,7 @@ func Test_doStepAttestationFormat(t *testing.T) {
 			Format: "step",
 			AttStatement: map[string]any{
 				"x5c": []any{leaf.Raw},
-				"alg": -7,
+				"alg": int64(-7),
 				"sig": cborSig,
 			},
 		}}, nil, true},
@@ -3809,7 +3841,7 @@ func Test_doStepAttestationFormat(t *testing.T) {
 			Format: "step",
 			AttStatement: map[string]any{
 				"x5c": []any{leaf.Raw, ca.Intermediate.Raw},
-				"alg": -7,
+				"alg": int64(-7),
 				"sig": string(cborSig),
 			},
 		}}, nil, true},
@@ -3817,7 +3849,7 @@ func Test_doStepAttestationFormat(t *testing.T) {
 			Format: "step",
 			AttStatement: map[string]any{
 				"x5c": []any{leaf.Raw, ca.Intermediate.Raw},
-				"alg": -7,
+				"alg": int64(-7),
 				"sig": []byte("bad-sig"),
 			},
 		}}, nil, true},
@@ -3825,7 +3857,7 @@ func Test_doStepAttestationFormat(t *testing.T) {
 			Format: "step",
 			AttStatement: map[string]any{
 				"x5c": []any{leaf.Raw, ca.Intermediate.Raw},
-				"alg": -7,
+				"alg": int64(-7),
 				"sig": cborSig,
 			},
 		}}, nil, true},
@@ -3833,7 +3865,7 @@ func Test_doStepAttestationFormat(t *testing.T) {
 			Format: "step",
 			AttStatement: map[string]any{
 				"x5c": []any{leaf.Raw, ca.Intermediate.Raw},
-				"alg": -7,
+				"alg": int64(-7),
 				"sig": otherCBORSig,
 			},
 		}}, nil, true},
@@ -3841,7 +3873,7 @@ func Test_doStepAttestationFormat(t *testing.T) {
 			Format: "step",
 			AttStatement: map[string]any{
 				"x5c": []any{makeLeaf(mustSigner("EC", "P-384", 0), serialNumber).Raw, ca.Intermediate.Raw},
-				"alg": -7,
+				"alg": int64(-35),
 				"sig": cborSig,
 			},
 		}}, nil, true},
@@ -3849,7 +3881,7 @@ func Test_doStepAttestationFormat(t *testing.T) {
 			Format: "step",
 			AttStatement: map[string]any{
 				"x5c": []any{makeLeaf(mustSigner("RSA", "", 2048), serialNumber).Raw, ca.Intermediate.Raw},
-				"alg": -7,
+				"alg": int64(-257),
 				"sig": cborSig,
 			},
 		}}, nil, true},
@@ -3857,7 +3889,7 @@ func Test_doStepAttestationFormat(t *testing.T) {
 			Format: "step",
 			AttStatement: map[string]any{
 				"x5c": []any{makeLeaf(mustSigner("OKP", "Ed25519", 0), serialNumber).Raw, ca.Intermediate.Raw},
-				"alg": -7,
+				"alg": int64(-8),
 				"sig": cborSig,
 			},
 		}}, nil, true},
@@ -3865,7 +3897,7 @@ func Test_doStepAttestationFormat(t *testing.T) {
 			Format: "step",
 			AttStatement: map[string]any{
 				"x5c": []any{makeLeaf(signer, []byte("bad-serial")).Raw, ca.Intermediate.Raw},
-				"alg": -7,
+				"alg": int64(-7),
 				"sig": cborSig,
 			},
 		}}, nil, true},
@@ -3959,7 +3991,7 @@ func Test_doStepAttestationFormat_noCAIntermediate(t *testing.T) {
 			Format: "step",
 			AttStatement: map[string]any{
 				"x5c": []any{leaf.Raw, ca.Intermediate.Raw},
-				"alg": -7,
+				"alg": int64(-7),
 				"sig": cborSig,
 			},
 		}}, nil, true},
@@ -4010,7 +4042,7 @@ func Test_deviceAttest01Validate(t *testing.T) {
 	}{
 		Format: "step",
 		AttStatement: map[string]any{
-			"alg": -7,
+			"alg": int64(-7),
 			"sig": "",
 		},
 	})
@@ -4027,7 +4059,7 @@ func Test_deviceAttest01Validate(t *testing.T) {
 	}{
 		Format: "unsupported-format",
 		AttStatement: map[string]any{
-			"alg": -7,
+			"alg": int64(-7),
 			"sig": "",
 		},
 	})
@@ -4694,7 +4726,7 @@ func Test_deviceAttest01Validate(t *testing.T) {
 			}{
 				Format: "step",
 				AttStatement: map[string]any{
-					"alg": -7,
+					"alg": int64(-7),
 					"sig": cborSig,
 				},
 			})
@@ -4847,7 +4879,7 @@ func Test_deviceAttest01Validate(t *testing.T) {
 				Format: "bogus-format",
 				AttStatement: map[string]any{
 					"x5c": []any{leaf.Raw, ca.Intermediate.Raw},
-					"alg": -7,
+					"alg": int64(-7),
 					"sig": cborSig,
 				},
 			})
@@ -5033,9 +5065,9 @@ func Test_deviceAttest01Validate(t *testing.T) {
 				wantErr: nil,
 			}
 		},
-		"ok/step-managed-device-id": func(t *testing.T) test {
+		"ok/step-managed-device-id-p256": func(t *testing.T) test {
 			jwk, keyAuth := mustAccountAndKeyAuthorization(t, "token")
-			payload, leaf, root := mustAttestStepManagedDeviceID(t, "nonce", keyAuth, "12345678")
+			payload, leaf, root := mustAttestStepManagedDeviceID(t, elliptic.P256(), "nonce", keyAuth, "12345678")
 
 			caRoot := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: root.Raw})
 			ctx := NewProvisionerContext(context.Background(), mustAttestationProvisioner(t, caRoot))
@@ -5074,6 +5106,143 @@ func Test_deviceAttest01Validate(t *testing.T) {
 							assert.Equal(t, payload, updch.Payload)
 							assert.Equal(t, "step", updch.PayloadFormat)
 
+							return nil
+						},
+					},
+				},
+				wantErr: nil,
+			}
+		},
+		"ok/step-managed-device-id-p384": func(t *testing.T) test {
+			jwk, keyAuth := mustAccountAndKeyAuthorization(t, "token")
+			payload, leaf, root := mustAttestStepManagedDeviceID(t, elliptic.P384(), "nonce", keyAuth, "12345678")
+
+			caRoot := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: root.Raw})
+			ctx := NewProvisionerContext(context.Background(), mustAttestationProvisioner(t, caRoot))
+
+			return test{
+				args: args{
+					ctx: ctx,
+					jwk: jwk,
+					ch: &Challenge{
+						ID:              "chID",
+						AuthorizationID: "azID",
+						Token:           "token",
+						Type:            "device-attest-01",
+						Status:          StatusPending,
+						Value:           "12345678",
+					},
+					payload: payload,
+					db: &MockDB{
+						MockGetAuthorization: func(ctx context.Context, id string) (*Authorization, error) {
+							assert.Equal(t, "azID", id)
+							return &Authorization{ID: "azID"}, nil
+						},
+						MockUpdateAuthorization: func(ctx context.Context, az *Authorization) error {
+							fingerprint, err := keyutil.Fingerprint(leaf.PublicKey)
+							assert.NoError(t, err)
+							assert.Equal(t, "azID", az.ID)
+							assert.Equal(t, fingerprint, az.Fingerprint)
+							return nil
+						},
+						MockUpdateChallenge: func(ctx context.Context, updch *Challenge) error {
+							assert.Equal(t, "chID", updch.ID)
+							assert.Equal(t, "token", updch.Token)
+							assert.Equal(t, StatusValid, updch.Status)
+							assert.Equal(t, ChallengeType("device-attest-01"), updch.Type)
+							assert.Equal(t, "12345678", updch.Value)
+							assert.Equal(t, payload, updch.Payload)
+							assert.Equal(t, "step", updch.PayloadFormat)
+
+							return nil
+						},
+					},
+				},
+				wantErr: nil,
+			}
+		},
+		"ok/step-managed-device-id-p521": func(t *testing.T) test {
+			jwk, keyAuth := mustAccountAndKeyAuthorization(t, "token")
+			payload, leaf, root := mustAttestStepManagedDeviceID(t, elliptic.P521(), "nonce", keyAuth, "12345678")
+
+			caRoot := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: root.Raw})
+			ctx := NewProvisionerContext(context.Background(), mustAttestationProvisioner(t, caRoot))
+
+			return test{
+				args: args{
+					ctx: ctx,
+					jwk: jwk,
+					ch: &Challenge{
+						ID:              "chID",
+						AuthorizationID: "azID",
+						Token:           "token",
+						Type:            "device-attest-01",
+						Status:          StatusPending,
+						Value:           "12345678",
+					},
+					payload: payload,
+					db: &MockDB{
+						MockGetAuthorization: func(ctx context.Context, id string) (*Authorization, error) {
+							assert.Equal(t, "azID", id)
+							return &Authorization{ID: "azID"}, nil
+						},
+						MockUpdateAuthorization: func(ctx context.Context, az *Authorization) error {
+							fingerprint, err := keyutil.Fingerprint(leaf.PublicKey)
+							assert.NoError(t, err)
+							assert.Equal(t, "azID", az.ID)
+							assert.Equal(t, fingerprint, az.Fingerprint)
+							return nil
+						},
+						MockUpdateChallenge: func(ctx context.Context, updch *Challenge) error {
+							assert.Equal(t, "chID", updch.ID)
+							assert.Equal(t, "token", updch.Token)
+							assert.Equal(t, StatusValid, updch.Status)
+							assert.Equal(t, ChallengeType("device-attest-01"), updch.Type)
+							assert.Equal(t, "12345678", updch.Value)
+							assert.Equal(t, payload, updch.Payload)
+							assert.Equal(t, "step", updch.PayloadFormat)
+
+							return nil
+						},
+					},
+				},
+				wantErr: nil,
+			}
+		},
+		"fail/step-managed-device-id-p224": func(t *testing.T) test {
+			jwk, keyAuth := mustAccountAndKeyAuthorization(t, "token")
+			payload, _, root := mustAttestStepManagedDeviceID(t, elliptic.P224(), "nonce", keyAuth, "12345678")
+
+			caRoot := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: root.Raw})
+			ctx := NewProvisionerContext(context.Background(), mustAttestationProvisioner(t, caRoot))
+
+			return test{
+				args: args{
+					ctx: ctx,
+					jwk: jwk,
+					ch: &Challenge{
+						ID:              "chID",
+						AuthorizationID: "azID",
+						Token:           "token",
+						Type:            "device-attest-01",
+						Status:          StatusPending,
+						Value:           "12345678",
+					},
+					payload: payload,
+					db: &MockDB{
+						MockGetAuthorization: func(ctx context.Context, id string) (*Authorization, error) {
+							assert.Equal(t, "azID", id)
+							return &Authorization{ID: "azID"}, nil
+						},
+						MockUpdateChallenge: func(ctx context.Context, updch *Challenge) error {
+							assert.Equal(t, "chID", updch.ID)
+							assert.Equal(t, "token", updch.Token)
+							assert.Equal(t, StatusInvalid, updch.Status)
+							assert.Equal(t, ChallengeType("device-attest-01"), updch.Type)
+							assert.Equal(t, "12345678", updch.Value)
+							assert.Equal(t, payload, updch.Payload)
+							assert.Equal(t, "", updch.PayloadFormat)
+							assert.EqualError(t, updch.Error, "unsupported elliptic curve P-224")
 							return nil
 						},
 					},
