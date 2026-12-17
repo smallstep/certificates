@@ -25,22 +25,65 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ---
 
-## [TPB] - TBD
+## [0.31.0] - 2026-12-15
 
 ### Added
 
 - Support for ML-DSA (FIPS 204) keys, available when built with Go 1.27 or
-  newer. JOSE-based flows (JWK, JWS and JWT tokens) do not support ML-DSA yet.
+  newer. JOSE-based flows other than ACME account keys (JWK, JWS and JWT
+  tokens) do not support ML-DSA yet (smallstep/certificates#2785)
+- Accept ML-DSA-44, ML-DSA-65 and ML-DSA-87 account keys in ACME requests,
+  including with external account binding, when built with Go 1.27 or newer
+  (smallstep/certificates#2882)
+- Add `android-key` attestation format support to the ACME provisioner
+  (smallstep/certificates#2749, smallstep/certificates#2750, smallstep/certificates#2768)
+- Add `provisionerName` to X.509 and SSH webhook requests; it was only set for
+  SCEP webhooks (smallstep/certificates#2618, smallstep/certificates#2631)
+- Make UPN SANs requested in a CSR available to templates as
+  `.Insecure.CR.UserPrincipalNames`. Webhook payloads gain a
+  `userPrincipalNames` field in `x509CertificateRequest` (smallstep/certificates#2868)
+- Add AWS RSA identity document root certificates for the mx-central-1,
+  ap-southeast-5, ap-southeast-6, ap-southeast-7, ap-east-2 and eusc-de-east-1
+  regions (smallstep/certificates#2795)
 
 ### Changed
 
 - `--resolver` now accepts an address without a port and uses port 53. Before,
   an address without a port caused all DNS queries to fail with
-  `missing port in address`.
+  `missing port in address` (smallstep/certificates#2818)
+- Initialize new CAs with ECDSA P-384 root, intermediate and SSH signing keys
+  instead of P-256 by default. `pki.WithSignatureAlgorithm` selects another
+  algorithm (smallstep/certificates#2872)
+- Log the underlying error when SCEP challenge validation fails, instead of
+  only "failed validating challenge password" (smallstep/certificates#2845)
 
 ### Deprecated
 
 - Go 1.25 support. Go 1.26 or newer is now required.
+
+### Removed
+
+- Remove support for passing an `http2.Transport` to `ca.Client`; a plain
+  `http.Transport` already speaks HTTP/2 (smallstep/certificates#2827)
+
+### Fixed
+
+- Fix HSM container startup failure caused by `pcscd` polkit authorization on
+  Debian Trixie, and allow using the host's `pcscd` (smallstep/certificates#2630)
+- Omit unset `notBefore` and `notAfter` times when serializing an ACME
+  `NewOrderRequest`, for compatibility with ACME servers that reject zero
+  times (smallstep/certificates#2690)
+- Fix panic in name policy validation on an empty or single-character domain (smallstep/certificates#2715)
+- Fix panic in metrics when signing an SSH certificate fails (smallstep/certificates#2784)
+- Set `Content-Type: application/json` on provisioner webhook requests (smallstep/certificates#2794)
+- Return 401 unauthorized instead of 500 when an ACME external account binding
+  key that is already bound is reused (smallstep/certificates#2830)
+
+### Security
+
+- Redact the path and query of webhook URLs from transport errors, so tokens in
+  a webhook URL no longer leak into logs (smallstep/certificates#2846)
+- Update go-jose to v4.1.6 to address GHSA-mgcc-cww5-fp2q (smallstep/certificates#2844)
 
 ## [0.30.2] - 2026-03-22
 

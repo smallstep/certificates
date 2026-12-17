@@ -19,7 +19,7 @@ import (
 // pointed to by v.
 func JSON(r io.Reader, v any) error {
 	if err := json.NewDecoder(r).Decode(v); err != nil {
-		return errs.BadRequestErr(err, "error decoding json")
+		return readError(err, "error decoding json")
 	}
 	return nil
 }
@@ -29,7 +29,7 @@ func JSON(r io.Reader, v any) error {
 func ProtoJSON(r io.Reader, m proto.Message) error {
 	data, err := io.ReadAll(r)
 	if err != nil {
-		return errs.BadRequestErr(err, "error reading request body")
+		return readError(err, "error reading request body")
 	}
 
 	switch err := protojson.Unmarshal(data, m); {
@@ -38,6 +38,18 @@ func ProtoJSON(r io.Reader, m proto.Message) error {
 	default:
 		return err
 	}
+}
+
+// readError returns a 413 error if err was caused by reading a request body
+// larger than the limit set with [http.MaxBytesReader] or
+// [http.MaxBytesHandler]; otherwise it returns a 400 error with the given
+// message.
+func readError(err error, msg string) error {
+	if mbe, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		return errs.NewError(http.StatusRequestEntityTooLarge, err,
+			"request body exceeds the maximum size of %d bytes", mbe.Limit)
+	}
+	return errs.BadRequestErr(err, "%s", msg)
 }
 
 // badProtoJSONError is an error type that is returned by ProtoJSON

@@ -2,7 +2,12 @@ package pki
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/x509"
+	"encoding/pem"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -10,6 +15,7 @@ import (
 
 	"github.com/smallstep/cli-utils/step"
 	"github.com/smallstep/nosql"
+	kmsapi "go.step.sm/crypto/kms/apiv1"
 
 	"github.com/smallstep/certificates/authority/admin"
 	admindb "github.com/smallstep/certificates/authority/admin/db/nosql"
@@ -310,6 +316,54 @@ func TestPKI_GenerateConfig(t *testing.T) {
 					}
 				}
 			}
+		})
+	}
+}
+
+func TestPKISignatureAlgorithm(t *testing.T) {
+	tests := []struct {
+		name          string
+		opts          []Option
+		wantCurve     elliptic.Curve
+		wantSigAlg    x509.SignatureAlgorithm
+		wantSSHPrefix string
+	}{
+		{"default", nil, elliptic.P384(), x509.ECDSAWithSHA384, "ecdsa-sha2-nistp384 "},
+		{"P-256", []Option{WithSignatureAlgorithm(kmsapi.ECDSAWithSHA256)}, elliptic.P256(), x509.ECDSAWithSHA256, "ecdsa-sha2-nistp256 "},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("STEPPATH", t.TempDir())
+
+			p, err := New(apiv1.Options{
+				Type:      "softcas",
+				IsCreator: true,
+			}, tt.opts...)
+			require.NoError(t, err)
+
+			pass := []byte("password")
+			root, err := p.GenerateRootCertificate("Test", "Test", "test", pass)
+			require.NoError(t, err)
+			require.NoError(t, p.GenerateIntermediateCertificate("Test", "Test", "test", root, pass))
+			require.NoError(t, p.GenerateSSHSigningKeys(pass))
+
+			assertECKey := func(cert *x509.Certificate) {
+				t.Helper()
+				pub, ok := cert.PublicKey.(*ecdsa.PublicKey)
+				require.True(t, ok)
+				assert.Equal(t, tt.wantCurve, pub.Curve)
+				assert.Equal(t, tt.wantSigAlg, cert.SignatureAlgorithm)
+			}
+			assertECKey(root.Certificate)
+
+			block, _ := pem.Decode(p.Files[p.Intermediate])
+			require.NotNil(t, block)
+			intermediate, err := x509.ParseCertificate(block.Bytes)
+			require.NoError(t, err)
+			assertECKey(intermediate)
+
+			assert.True(t, strings.HasPrefix(string(p.Files[p.Ssh.HostPublicKey]), tt.wantSSHPrefix))
+			assert.True(t, strings.HasPrefix(string(p.Files[p.Ssh.UserPublicKey]), tt.wantSSHPrefix))
 		})
 	}
 }

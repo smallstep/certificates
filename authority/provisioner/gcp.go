@@ -139,9 +139,10 @@ func (p *GCP) GetTokenID(token string) (string, error) {
 	}
 
 	// If TOFU is disabled create an ID for the token, so it cannot be reused.
+	// The ID is derived from the canonical encoding of the token rather than
+	// from its raw text, as the same signed token has multiple valid spellings.
 	if p.DisableTrustOnFirstUse {
-		sum := sha256.Sum256([]byte(token))
-		return strings.ToLower(hex.EncodeToString(sum[:])), nil
+		return TokenID(token)
 	}
 
 	// Get claims w/out verification.

@@ -529,6 +529,15 @@ func TestHandler_GetChallenge(t *testing.T) {
 	u := fmt.Sprintf("%s/acme/%s/challenge/%s/%s",
 		baseURL.String(), provName, "authzID", "chID")
 
+	mockGetAuthorization := func(ctx context.Context, id string) (*acme.Authorization, error) {
+		assert.Equals(t, id, "authzID")
+		return &acme.Authorization{
+			ID:         "authzID",
+			AccountID:  "accID",
+			Challenges: []*acme.Challenge{{ID: "otherID"}, {ID: "chID"}},
+		}, nil
+	}
+
 	type test struct {
 		db         acme.DB
 		vc         acme.Client
@@ -614,6 +623,75 @@ func TestHandler_GetChallenge(t *testing.T) {
 				err:        acme.NewError(acme.ErrorUnauthorizedType, "accout id mismatch"),
 			}
 		},
+		"fail/db.GetAuthorization-error": func(t *testing.T) test {
+			acc := &acme.Account{ID: "accID"}
+			ctx := acme.NewProvisionerContext(context.Background(), prov)
+			ctx = context.WithValue(ctx, accContextKey, acc)
+			ctx = context.WithValue(ctx, payloadContextKey, &payloadInfo{isEmptyJSON: true})
+			ctx = context.WithValue(ctx, chi.RouteCtxKey, chiCtx)
+			return test{
+				db: &acme.MockDB{
+					MockGetChallenge: func(ctx context.Context, chID, azID string) (*acme.Challenge, error) {
+						return &acme.Challenge{ID: "chID", AccountID: "accID"}, nil
+					},
+					MockGetAuthorization: func(ctx context.Context, id string) (*acme.Authorization, error) {
+						assert.Equals(t, id, "authzID")
+						return nil, acme.NewErrorISE("force")
+					},
+				},
+				ctx:        ctx,
+				statusCode: 500,
+				err:        acme.NewErrorISE("force"),
+			}
+		},
+		"fail/authorization-account-id-mismatch": func(t *testing.T) test {
+			acc := &acme.Account{ID: "accID"}
+			ctx := acme.NewProvisionerContext(context.Background(), prov)
+			ctx = context.WithValue(ctx, accContextKey, acc)
+			ctx = context.WithValue(ctx, payloadContextKey, &payloadInfo{isEmptyJSON: true})
+			ctx = context.WithValue(ctx, chi.RouteCtxKey, chiCtx)
+			return test{
+				db: &acme.MockDB{
+					MockGetChallenge: func(ctx context.Context, chID, azID string) (*acme.Challenge, error) {
+						return &acme.Challenge{ID: "chID", AccountID: "accID"}, nil
+					},
+					MockGetAuthorization: func(ctx context.Context, id string) (*acme.Authorization, error) {
+						return &acme.Authorization{
+							ID:         "authzID",
+							AccountID:  "foo",
+							Challenges: []*acme.Challenge{{ID: "chID"}},
+						}, nil
+					},
+				},
+				ctx:        ctx,
+				statusCode: 401,
+				err:        acme.NewError(acme.ErrorUnauthorizedType, "account 'accID' does not own authorization 'authzID'"),
+			}
+		},
+		"fail/challenge-not-in-authorization": func(t *testing.T) test {
+			acc := &acme.Account{ID: "accID"}
+			ctx := acme.NewProvisionerContext(context.Background(), prov)
+			ctx = context.WithValue(ctx, accContextKey, acc)
+			ctx = context.WithValue(ctx, payloadContextKey, &payloadInfo{isEmptyJSON: true})
+			ctx = context.WithValue(ctx, chi.RouteCtxKey, chiCtx)
+			return test{
+				db: &acme.MockDB{
+					MockGetChallenge: func(ctx context.Context, chID, azID string) (*acme.Challenge, error) {
+						return &acme.Challenge{ID: "chID", AccountID: "accID"}, nil
+					},
+					MockGetAuthorization: func(ctx context.Context, id string) (*acme.Authorization, error) {
+						return &acme.Authorization{
+							ID:         "authzID",
+							AccountID:  "accID",
+							Challenges: []*acme.Challenge{{ID: "otherID"}},
+						}, nil
+					},
+				},
+				ctx:        ctx,
+				statusCode: 401,
+				err:        acme.NewError(acme.ErrorUnauthorizedType, "challenge 'chID' does not belong to authorization 'authzID'"),
+			}
+		},
 		"fail/no-jwk": func(t *testing.T) test {
 			acc := &acme.Account{ID: "accID"}
 			ctx := acme.NewProvisionerContext(context.Background(), prov)
@@ -625,8 +703,9 @@ func TestHandler_GetChallenge(t *testing.T) {
 					MockGetChallenge: func(ctx context.Context, chID, azID string) (*acme.Challenge, error) {
 						assert.Equals(t, chID, "chID")
 						assert.Equals(t, azID, "authzID")
-						return &acme.Challenge{AccountID: "accID"}, nil
+						return &acme.Challenge{ID: "chID", AccountID: "accID"}, nil
 					},
+					MockGetAuthorization: mockGetAuthorization,
 				},
 				ctx:        ctx,
 				statusCode: 500,
@@ -645,8 +724,9 @@ func TestHandler_GetChallenge(t *testing.T) {
 					MockGetChallenge: func(ctx context.Context, chID, azID string) (*acme.Challenge, error) {
 						assert.Equals(t, chID, "chID")
 						assert.Equals(t, azID, "authzID")
-						return &acme.Challenge{AccountID: "accID"}, nil
+						return &acme.Challenge{ID: "chID", AccountID: "accID"}, nil
 					},
+					MockGetAuthorization: mockGetAuthorization,
 				},
 				ctx:        ctx,
 				statusCode: 500,
@@ -669,11 +749,13 @@ func TestHandler_GetChallenge(t *testing.T) {
 						assert.Equals(t, chID, "chID")
 						assert.Equals(t, azID, "authzID")
 						return &acme.Challenge{
+							ID:        "chID",
 							Status:    acme.StatusPending,
 							Type:      acme.HTTP01,
 							AccountID: "accID",
 						}, nil
 					},
+					MockGetAuthorization: mockGetAuthorization,
 					MockUpdateChallenge: func(ctx context.Context, ch *acme.Challenge) error {
 						assert.Equals(t, ch.Status, acme.StatusPending)
 						assert.Equals(t, ch.Type, acme.HTTP01)
@@ -715,6 +797,7 @@ func TestHandler_GetChallenge(t *testing.T) {
 							AccountID: "accID",
 						}, nil
 					},
+					MockGetAuthorization: mockGetAuthorization,
 					MockUpdateChallenge: func(ctx context.Context, ch *acme.Challenge) error {
 						assert.Equals(t, ch.Status, acme.StatusPending)
 						assert.Equals(t, ch.Type, acme.HTTP01)

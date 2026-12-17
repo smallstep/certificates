@@ -372,6 +372,7 @@ func runWireIntegration(
 		azs = append(azs, az)
 		for _, challenge := range az.Challenges {
 			chiCtx := chi.NewRouteContext()
+			chiCtx.URLParams.Add("authzID", az.ID)
 			chiCtx.URLParams.Add("chID", challenge.ID)
 			ctx = context.WithValue(ctx, chi.RouteCtxKey, chiCtx)
 

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -140,13 +141,23 @@ func (o *Order) UpdateStatus(ctx context.Context, db DB) error {
 	return nil
 }
 
-// getAuthorizationFingerprint returns a fingerprint from the list of authorizations. This
-// fingerprint is used on the device-attest-01 flow to verify the attestation
-// certificate public key with the CSR public key.
+// getAuthorizationFingerprint returns the fingerprint of the attested key of
+// the order. This fingerprint is used on the device-attest-01 flow to verify
+// the attestation certificate public key with the CSR public key.
 //
-// There's no point on reading all the authorizations as there will be only one
-// for a permanent identifier.
+// If the DB implements [FingerprintDB], the fingerprint is the one returned by
+// the DB, and the authorizations are not read. Otherwise, it is the fingerprint
+// stored in the authorizations of the order. There's no point on reading all
+// the authorizations as there will be only one for a permanent identifier.
 func (o *Order) getAuthorizationFingerprint(ctx context.Context, db DB) (string, error) {
+	if fdb, ok := db.(FingerprintDB); ok {
+		fingerprint, err := fdb.GetOrderFingerprint(ctx, o)
+		if err != nil {
+			return "", WrapErrorISE(err, "error getting fingerprint for order %q", o.ID)
+		}
+		return fingerprint, nil
+	}
+
 	for _, azID := range o.AuthorizationIDs {
 		az, err := db.GetAuthorization(ctx, azID)
 		if err != nil {
@@ -156,6 +167,14 @@ func (o *Order) getAuthorizationFingerprint(ctx context.Context, db DB) (string,
 		// be only one for a permanent identifier.
 		if az.Fingerprint != "" {
 			return az.Fingerprint, nil
+		}
+		// A valid device-attest-01 challenge always stores the attested key
+		// fingerprint in its authorization. Fail if it's missing, so a
+		// certificate is never issued for a key that was not attested.
+		if slices.ContainsFunc(az.Challenges, func(ch *Challenge) bool {
+			return ch.Type == DEVICEATTEST01 && ch.Status == StatusValid
+		}) {
+			return "", NewError(ErrorUnauthorizedType, "authorization %s is missing the attested key fingerprint", azID)
 		}
 	}
 	return "", nil
