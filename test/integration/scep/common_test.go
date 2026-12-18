@@ -238,6 +238,11 @@ func (c *client) getCACert(t *testing.T) error {
 
 type certificateParserFunc = func(der []byte) (*x509.Certificate, error)
 
+// responseValidatorFunc is used to validate the CertRep response from the
+// SCEP server. Returns a bool signaling whether the caller should continue
+// after the function returns.
+type responseValidatorFunc = func(t *testing.T, resp *http.Response, body []byte) bool
+
 type option func(o *options)
 
 type options struct {
@@ -248,6 +253,7 @@ type options struct {
 	signer            crypto.Signer
 	messageType       scep.MessageType
 	certificateParser certificateParserFunc
+	responseValidator responseValidatorFunc
 }
 
 func withChallenge(challenge string) option {
@@ -280,6 +286,23 @@ func withCertificateParser(certificateParser certificateParserFunc) option {
 	}
 }
 
+func withResponseValidator(responseValidator responseValidatorFunc) option {
+	return func(o *options) {
+		o.responseValidator = responseValidator
+	}
+}
+
+// defaultResponseValidatorFunc verifies the Content-Type header has the expected
+// value of "application/x-pki-message". It always returns true, signaling that
+// callers should continue after the function returns.
+var defaultResponseValidatorFunc = func(t *testing.T, resp *http.Response, body []byte) bool {
+	t.Helper()
+
+	assert.Equal(t, "application/x-pki-message", resp.Header.Get("Content-Type"))
+
+	return true
+}
+
 func (c *client) requestCertificate(t *testing.T, opts ...option) (*x509.Certificate, error) {
 	o := &options{
 		commonName:        "test.localhost",
@@ -287,6 +310,7 @@ func (c *client) requestCertificate(t *testing.T, opts ...option) (*x509.Certifi
 		challenge:         "the-challenge",
 		messageType:       scep.PKCSReq,
 		certificateParser: x509.ParseCertificate,
+		responseValidator: defaultResponseValidatorFunc,
 	}
 	for _, applyTo := range opts {
 		applyTo(o)
@@ -380,16 +404,16 @@ func (c *client) requestCertificate(t *testing.T, opts ...option) (*x509.Certifi
 	}
 	defer resp.Body.Close()
 
-	if ct := resp.Header.Get("Content-Type"); ct != "application/x-pki-message" {
-		return nil, fmt.Errorf("received unexpected content type %q", ct)
-	}
-
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("failed reading response body: %w", err)
 	}
 
 	t.Log(string(body))
+
+	if shouldContinue := o.responseValidator(t, resp, body); !shouldContinue {
+		return nil, fmt.Errorf("returning early after response validation")
+	}
 
 	signedData, err := pkcs7.Parse(body)
 	if err != nil {

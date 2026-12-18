@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -169,7 +170,7 @@ type AWS struct {
 	DisableCustomSANs      bool     `json:"disableCustomSANs"`
 	DisableTrustOnFirstUse bool     `json:"disableTrustOnFirstUse"`
 	IMDSVersions           []string `json:"imdsVersions"`
-	InstanceAge            Duration `json:"instanceAge,omitempty"`
+	InstanceAge            Duration `json:"instanceAge"`
 	IIDRoots               string   `json:"iidRoots,omitempty"`
 	Claims                 *Claims  `json:"claims,omitempty"`
 	Options                *Options `json:"options,omitempty"`
@@ -198,10 +199,11 @@ func (p *AWS) GetTokenID(token string) (string, error) {
 		return "", err
 	}
 	// If TOFU is disabled create an ID for the token, so it cannot be reused.
-	// The timestamps, document and signatures should be mostly unique.
+	// The timestamps, document and signatures should be mostly unique. The ID
+	// is derived from the canonical encoding of the token rather than from its
+	// raw text, as the same signed token has multiple valid spellings.
 	if p.DisableTrustOnFirstUse {
-		sum := sha256.Sum256([]byte(token))
-		return strings.ToLower(hex.EncodeToString(sum[:])), nil
+		return TokenID(token)
 	}
 
 	// Use provisioner + instance-id as the identifier.
@@ -290,7 +292,7 @@ func (p *AWS) GetIdentityToken(subject, caURL string) (string, error) {
 		},
 	}
 
-	tok, err := jose.Signed(signer).Claims(payload).CompactSerialize()
+	tok, err := jose.Signed(signer).Claims(payload).Serialize()
 	if err != nil {
 		return "", errors.Wrap(err, "error serializing token")
 	}
@@ -590,11 +592,8 @@ func (p *AWS) authorizeToken(token string) (*awsPayload, error) {
 	// validate accounts
 	if len(p.Accounts) > 0 {
 		var found bool
-		for _, sa := range p.Accounts {
-			if sa == doc.AccountID {
-				found = true
-				break
-			}
+		if slices.Contains(p.Accounts, doc.AccountID) {
+			found = true
 		}
 		if !found {
 			return nil, errs.Unauthorized("aws.authorizeToken; invalid aws identity document - accountId is not valid")

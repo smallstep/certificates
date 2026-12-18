@@ -1,6 +1,7 @@
 package sceptest
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"encoding/json"
@@ -91,13 +92,11 @@ func TestFailsIssuingCertificateUsingRegularSCEPWithUpstreamCAS(t *testing.T) {
 	require.NoError(t, err)
 
 	var wg sync.WaitGroup
-	wg.Add(1)
 
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		err = c.Run()
 		require.ErrorIs(t, err, http.ErrServerClosed)
-	}()
+	})
 
 	// instantiate a client for the CA running at the random address
 	caClient := newCAClient(t, fmt.Sprintf("https://localhost:%s", port), rootFilepath)
@@ -106,8 +105,14 @@ func TestFailsIssuingCertificateUsingRegularSCEPWithUpstreamCAS(t *testing.T) {
 	// issuance is expected to fail when an upstream CAS is configured, as the current
 	// CAS interfaces do not support providing a decrypter.
 	scepClient := createSCEPClient(t, fmt.Sprintf("https://localhost:%s/scep/scep", port), m.Root)
-	cert, err := scepClient.requestCertificate(t)
-	assert.Error(t, err)
+	cert, err := scepClient.requestCertificate(t, withResponseValidator(func(t *testing.T, resp *http.Response, body []byte) bool {
+		t.Helper()
+
+		assert.Equal(t, `scep get request failed: failed selecting decrypter: provisioner "scep" does not have a default decrypter available`, string(bytes.TrimSpace(body)))
+
+		return false
+	}))
+	assert.EqualError(t, err, "returning early after response validation")
 	assert.Nil(t, cert)
 
 	// done testing; stop and wait for the server to quit

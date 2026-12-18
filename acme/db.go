@@ -56,6 +56,23 @@ type DB interface {
 	UpdateOrder(ctx context.Context, o *Order) error
 }
 
+// FingerprintDB is an optional interface that a DB can implement to customize
+// how the attested key fingerprint of an order is retrieved. If implemented,
+// it replaces the default lookup, and the authorizations are not read.
+//
+// GetOrderFingerprint is called on the finalization of every order:
+//
+//   - A non-empty fingerprint must match the fingerprint of the CSR key.
+//   - An empty fingerprint skips the check. Return it for orders without a
+//     device-attest-01 challenge.
+//   - To reject an order, return a new [Error] of type [ErrorUnauthorizedType].
+//     Any other error is reported as an internal server error.
+//
+// A type that wraps a DB must forward this method to keep the custom behavior.
+type FingerprintDB interface {
+	GetOrderFingerprint(ctx context.Context, o *Order) (string, error)
+}
+
 // WireDB is the interface used for operations on ACME Orders for Wire identifiers. This
 // is not a general purpose interface, and it should only be used when Wire identifiers
 // are enabled in the CA configuration. Currently it provides a runtime assertion only;
@@ -63,10 +80,10 @@ type DB interface {
 type WireDB interface {
 	DB
 	GetAllOrdersByAccountID(ctx context.Context, accountID string) ([]string, error)
-	CreateDpopToken(ctx context.Context, orderID string, dpop map[string]interface{}) error
-	GetDpopToken(ctx context.Context, orderID string) (map[string]interface{}, error)
-	CreateOidcToken(ctx context.Context, orderID string, idToken map[string]interface{}) error
-	GetOidcToken(ctx context.Context, orderID string) (map[string]interface{}, error)
+	CreateDpopToken(ctx context.Context, orderID string, dpop map[string]any) error
+	GetDpopToken(ctx context.Context, orderID string) (map[string]any, error)
+	CreateOidcToken(ctx context.Context, orderID string, idToken map[string]any) error
+	GetOidcToken(ctx context.Context, orderID string) (map[string]any, error)
 }
 
 type dbKey struct{}
@@ -132,7 +149,7 @@ type MockDB struct {
 	MockGetOrdersByAccountID func(ctx context.Context, accountID string) ([]string, error)
 	MockUpdateOrder          func(ctx context.Context, o *Order) error
 
-	MockRet1  interface{}
+	MockRet1  any
 	MockError error
 }
 
@@ -142,10 +159,10 @@ type MockDB struct {
 type MockWireDB struct {
 	MockDB
 	MockGetAllOrdersByAccountID func(ctx context.Context, accountID string) ([]string, error)
-	MockGetDpopToken            func(ctx context.Context, orderID string) (map[string]interface{}, error)
-	MockCreateDpopToken         func(ctx context.Context, orderID string, dpop map[string]interface{}) error
-	MockGetOidcToken            func(ctx context.Context, orderID string) (map[string]interface{}, error)
-	MockCreateOidcToken         func(ctx context.Context, orderID string, idToken map[string]interface{}) error
+	MockGetDpopToken            func(ctx context.Context, orderID string) (map[string]any, error)
+	MockCreateDpopToken         func(ctx context.Context, orderID string, dpop map[string]any) error
+	MockGetOidcToken            func(ctx context.Context, orderID string) (map[string]any, error)
+	MockCreateOidcToken         func(ctx context.Context, orderID string, idToken map[string]any) error
 }
 
 // CreateAccount mock.

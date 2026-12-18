@@ -35,6 +35,7 @@ import (
 	"github.com/smallstep/go-attestation/attest"
 	"go.step.sm/crypto/jose"
 	"go.step.sm/crypto/keyutil"
+	"go.step.sm/crypto/mldsa"
 	"go.step.sm/crypto/pemutil"
 	"go.step.sm/crypto/x509util"
 
@@ -78,6 +79,16 @@ var (
 	StrictFQDN bool
 )
 
+const (
+	// maxKeyAuthorizationSize is the maximum number of bytes read from the body of
+	// an http-01 challenge response.
+	maxKeyAuthorizationSize = 1024
+
+	// maxResponseHeaderBytes is the maximum number of bytes read from the headers
+	// of an http-01 challenge response.
+	maxResponseHeaderBytes = 16 << 10
+)
+
 // Challenge represents an ACME response Challenge type.
 type Challenge struct {
 	ID              string        `json:"-"`
@@ -96,7 +107,7 @@ type Challenge struct {
 }
 
 // ToLog enables response logging.
-func (ch *Challenge) ToLog() (interface{}, error) {
+func (ch *Challenge) ToLog() (any, error) {
 	b, err := json.Marshal(ch)
 	if err != nil {
 		return nil, WrapErrorISE(err, "error marshaling challenge for logging")
@@ -162,11 +173,15 @@ func http01Validate(ctx context.Context, ch *Challenge, db DB, jwk *jose.JSONWeb
 			"error doing http GET for url %s with status code %d", u, resp.StatusCode))
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxKeyAuthorizationSize+1))
 	if err != nil {
-		return WrapErrorISE(err, "error reading "+
-			"response body for url %s", u)
+		return WrapErrorISE(err, "error reading response body for url %s", u)
 	}
+	if len(body) > maxKeyAuthorizationSize {
+		return storeError(ctx, db, ch, true, NewError(ErrorRejectedIdentifierType,
+			"response body for url %s exceeds %d bytes", u, maxKeyAuthorizationSize))
+	}
+
 	keyAuth := strings.TrimSpace(string(body))
 
 	expected, err := KeyAuthorization(ch.Token, jwk)
@@ -228,8 +243,7 @@ func dns01ChallengeHost(domain string) string {
 }
 
 func tlsAlert(err error) uint8 {
-	var opErr *net.OpError
-	if errors.As(err, &opErr) {
+	if opErr, ok := errors.AsType[*net.OpError](err); ok {
 		v := reflect.ValueOf(opErr.Err)
 		if v.Kind() == reflect.Uint8 {
 			return cast.Uint8(v.Uint())
@@ -378,11 +392,8 @@ func dns01Validate(ctx context.Context, ch *Challenge, db DB, jwk *jose.JSONWebK
 	h := sha256.Sum256([]byte(expectedKeyAuth))
 	expected := base64.RawURLEncoding.EncodeToString(h[:])
 	var found bool
-	for _, r := range txtRecords {
-		if r == expected {
-			found = true
-			break
-		}
+	if slices.Contains(txtRecords, expected) {
+		found = true
 	}
 	if !found {
 		return storeError(ctx, db, ch, false, NewError(ErrorRejectedIdentifierType,
@@ -681,9 +692,9 @@ func parseAndVerifyWireAccessToken(v wireVerifyParams) (*wireAccessToken, *wireD
 	}
 
 	if err := accessToken.ValidateWithLeeway(jose.Expected{
-		Time:     v.t,
-		Issuer:   v.issuer,
-		Audience: jose.Audience{v.audience},
+		Time:        v.t,
+		Issuer:      v.issuer,
+		AnyAudience: jose.Audience{v.audience},
 	}, 1*time.Minute); err != nil {
 		return nil, nil, fmt.Errorf("failed validation: %w", err)
 	}
@@ -727,8 +738,8 @@ func parseAndVerifyWireAccessToken(v wireVerifyParams) (*wireAccessToken, *wireD
 	}
 
 	if err := wireDpop.ValidateWithLeeway(jose.Expected{
-		Time:     v.t,
-		Audience: jose.Audience{v.audience},
+		Time:        v.t,
+		AnyAudience: jose.Audience{v.audience},
 	}, 1*time.Minute); err != nil {
 		return nil, nil, fmt.Errorf("failed DPoP validation: %w", err)
 	}
@@ -787,8 +798,8 @@ type payloadType struct {
 }
 
 type attestationObject struct {
-	Format       string                 `json:"fmt"`
-	AttStatement map[string]interface{} `json:"attStmt,omitempty"`
+	Format       string         `json:"fmt"`
+	AttStatement map[string]any `json:"attStmt,omitempty"`
 }
 
 // TODO(bweeks): move attestation verification to a shared package.
@@ -851,8 +862,7 @@ func deviceAttest01Validate(ctx context.Context, ch *Challenge, db DB, jwk *jose
 	case "android-key":
 		data, err := doAndroidKeyAttestationFormat(ctx, prov, ch, jwk, &att)
 		if err != nil {
-			var acmeError *Error
-			if errors.As(err, &acmeError) {
+			if acmeError, ok := errors.AsType[*Error](err); ok {
 				if acmeError.Status == 500 {
 					return acmeError
 				}
@@ -881,8 +891,7 @@ func deviceAttest01Validate(ctx context.Context, ch *Challenge, db DB, jwk *jose
 	case "apple":
 		data, err := doAppleAttestationFormat(ctx, prov, ch, &att)
 		if err != nil {
-			var acmeError *Error
-			if errors.As(err, &acmeError) {
+			if acmeError, ok := errors.AsType[*Error](err); ok {
 				if acmeError.Status == 500 {
 					return acmeError
 				}
@@ -917,8 +926,7 @@ func deviceAttest01Validate(ctx context.Context, ch *Challenge, db DB, jwk *jose
 	case "step":
 		data, err := doStepAttestationFormat(ctx, prov, ch, jwk, &att)
 		if err != nil {
-			var acmeError *Error
-			if errors.As(err, &acmeError) {
+			if acmeError, ok := errors.AsType[*Error](err); ok {
 				if acmeError.Status == 500 {
 					return acmeError
 				}
@@ -946,8 +954,7 @@ func deviceAttest01Validate(ctx context.Context, ch *Challenge, db DB, jwk *jose
 	case "tpm":
 		data, err := doTPMAttestationFormat(ctx, prov, ch, jwk, &att)
 		if err != nil {
-			var acmeError *Error
-			if errors.As(err, &acmeError) {
+			if acmeError, ok := errors.AsType[*Error](err); ok {
 				if acmeError.Status == 500 {
 					return acmeError
 				}
@@ -956,12 +963,11 @@ func deviceAttest01Validate(ctx context.Context, ch *Challenge, db DB, jwk *jose
 			return WrapErrorISE(err, "error validating attestation")
 		}
 
-		// TODO(hs): currently this will allow a request for which no PermanentIdentifiers have been
-		// extracted from the AK certificate. This is currently the case for AK certs from the CLI, as we
-		// haven't implemented a way for AK certs requested by the CLI to always contain the requested
-		// PermanentIdentifier. Omitting the check below doesn't allow just any request, as the Order can
-		// still fail if the challenge value isn't equal to the CSR subject.
-		if len(data.PermanentIdentifiers) > 0 && !slices.Contains(data.PermanentIdentifiers, ch.Value) { // TODO(hs): add support for HardwareModuleName
+		if len(data.PermanentIdentifiers) == 0 {
+			return storeError(ctx, db, ch, true, NewDetailedError(ErrorBadAttestationStatementType, "no attested permanent identifiers available"))
+		}
+
+		if !slices.Contains(data.PermanentIdentifiers, ch.Value) { // TODO(hs): add support for HardwareModuleName
 			subproblem := NewSubproblemWithIdentifier(
 				ErrorRejectedIdentifierType,
 				Identifier{Type: "permanent-identifier", Value: ch.Value},
@@ -1027,7 +1033,7 @@ func doTPMAttestationFormat(_ context.Context, prov Provisioner, ch *Challenge, 
 		return nil, NewDetailedError(ErrorBadAttestationStatementType, "version %q is not supported", ver)
 	}
 
-	x5c, ok := att.AttStatement["x5c"].([]interface{})
+	x5c, ok := att.AttStatement["x5c"].([]any)
 	if !ok {
 		return nil, NewDetailedError(ErrorBadAttestationStatementType, "x5c not present")
 	}
@@ -1099,16 +1105,6 @@ func doTPMAttestationFormat(_ context.Context, prov Provisioner, ch *Challenge, 
 	}
 
 	// TODO(hs): implement revocation check; Verify() doesn't perform CRL check nor OCSP lookup.
-
-	sans, err := x509util.ParseSubjectAlternativeNames(akCert)
-	if err != nil {
-		return nil, WrapDetailedError(ErrorBadAttestationStatementType, err, "failed parsing AK certificate Subject Alternative Names")
-	}
-
-	permanentIdentifiers := make([]string, len(sans.PermanentIdentifiers))
-	for i, pi := range sans.PermanentIdentifiers {
-		permanentIdentifiers[i] = pi.Identifier
-	}
 
 	// extract and validate pubArea, sig, certInfo and alg properties from the request body
 	pubArea, ok := att.AttStatement["pubArea"].([]byte)
@@ -1199,6 +1195,11 @@ func doTPMAttestationFormat(_ context.Context, prov Provisioner, ch *Challenge, 
 		return nil, WrapDetailedError(ErrorBadAttestationStatementType, err, "failed getting public key")
 	}
 
+	permanentIdentifiers, err := extractPermanentIdentifiers(akCert)
+	if err != nil {
+		return nil, WrapDetailedError(ErrorBadAttestationStatementType, err, "could not extract permanent identifiers")
+	}
+
 	data := &tpmAttestationData{
 		Certificate:          akCert,
 		VerifiedChains:       verifiedChains,
@@ -1211,6 +1212,55 @@ func doTPMAttestationFormat(_ context.Context, prov Provisioner, ch *Challenge, 
 
 	// TODO(hs): pass more attestation data, so that that can be used/recorded too?
 	return data, nil
+}
+
+func extractPermanentIdentifiers(cert *x509.Certificate) ([]string, error) {
+	sans, err := x509util.ParseSubjectAlternativeNames(cert)
+	if err != nil {
+		return nil, fmt.Errorf("failed parsing AK certificate Subject Alternative Names: %w", err)
+	}
+
+	if len(sans.PermanentIdentifiers) > 0 {
+		permanentIdentifiers := make([]string, len(sans.PermanentIdentifiers))
+		for i, pi := range sans.PermanentIdentifiers {
+			permanentIdentifiers[i] = pi.Identifier
+		}
+		return permanentIdentifiers, nil
+	}
+
+	// if no PermanentIdentifier SANs are available, look for a TPM EK URI
+	// in the URI SANs instead.
+	var permanentIdentifiers []string
+	for _, u := range sans.URIs {
+		ok, err := validateTPMIdentifierURI(u)
+		if err != nil {
+			return nil, fmt.Errorf("failed validating TPM identifier URI: %w", err)
+		}
+		if ok {
+			permanentIdentifiers = append(permanentIdentifiers, u.String())
+		}
+	}
+
+	return permanentIdentifiers, nil
+}
+
+// validateTPMIdentifierURI reports whether the provided URI is a TPM
+// identifier URI.
+func validateTPMIdentifierURI(u *url.URL) (bool, error) {
+	if u == nil || u.Scheme != "urn" || !strings.HasPrefix(u.Opaque, "ek:sha256:") {
+		return false, nil
+	}
+
+	data, err := base64.StdEncoding.DecodeString(u.Opaque[10:])
+	if err != nil {
+		return false, fmt.Errorf("failed base64 decoding URI %q: %w", u.String(), err)
+	}
+
+	if len(data) != 32 {
+		return false, fmt.Errorf("invalid TPM URI length %d", len(data))
+	}
+
+	return true, nil
 }
 
 var (
@@ -1340,7 +1390,7 @@ func doAppleAttestationFormat(_ context.Context, prov Provisioner, _ *Challenge,
 		roots.AddCert(root)
 	}
 
-	x5c, ok := att.AttStatement["x5c"].([]interface{})
+	x5c, ok := att.AttStatement["x5c"].([]any)
 	if !ok {
 		return nil, NewDetailedError(ErrorBadAttestationStatementType, "x5c not present")
 	}
@@ -1468,8 +1518,7 @@ type androidKeyAttestationData struct {
 // extension? That should immediately precede the cert with the key attestation
 // extension.
 func findAndroidAttestationCert(certs []*x509.Certificate) *x509.Certificate {
-	for i := len(certs) - 1; i >= 0; i-- {
-		cert := certs[i]
+	for _, cert := range slices.Backward(certs) {
 		for _, ext := range cert.Extensions {
 			if ext.Id.Equal(oidAndroidAttestation) {
 				return cert
@@ -1610,26 +1659,9 @@ func doAndroidKeyAttestationFormat(ctx context.Context, prov Provisioner, ch *Ch
 		return nil, NewDetailedError(ErrorBadAttestationStatementType, "no attestation certificate with OID 1.3.6.1.4.1.11129.2.1.17 found in the cert chain")
 	}
 
-	switch pub := attCert.PublicKey.(type) {
-	case *ecdsa.PublicKey:
-		if pub.Curve != elliptic.P256() {
-			return nil, NewDetailedError(ErrorBadAttestationStatementType, "unsupported elliptic curve %s", pub.Curve)
-		}
-		sum := sha256.Sum256([]byte(keyAuth))
-		if !ecdsa.VerifyASN1(pub, sum[:], sig) {
-			return nil, NewDetailedError(ErrorBadAttestationStatementType, "failed validating signature")
-		}
-	case *rsa.PublicKey:
-		sum := sha256.Sum256([]byte(keyAuth))
-		if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, sum[:], sig); err != nil {
-			return nil, NewDetailedError(ErrorBadAttestationStatementType, "failed validating signature")
-		}
-	case ed25519.PublicKey:
-		if !ed25519.Verify(pub, []byte(keyAuth), sig) {
-			return nil, NewDetailedError(ErrorBadAttestationStatementType, "failed validating signature")
-		}
-	default:
-		return nil, NewDetailedError(ErrorBadAttestationStatementType, "unsupported public key type %T", pub)
+	// Verify attestation statement sig
+	if err := validateAttestationSignature(attCert, keyAuth, sig); err != nil {
+		return nil, err
 	}
 
 	data := &androidKeyAttestationData{
@@ -1737,7 +1769,7 @@ func doStepAttestationFormat(_ context.Context, prov Provisioner, ch *Challenge,
 	}
 
 	// Extract x5c and verify certificate
-	x5c, ok := att.AttStatement["x5c"].([]interface{})
+	x5c, ok := att.AttStatement["x5c"].([]any)
 	if !ok {
 		return nil, NewDetailedError(ErrorBadAttestationStatementType, "x5c not present")
 	}
@@ -1785,31 +1817,15 @@ func doStepAttestationFormat(_ context.Context, prov Provisioner, ch *Challenge,
 	if err := cbor.Unmarshal(csig, &sig); err != nil {
 		return nil, NewDetailedError(ErrorBadAttestationStatementType, "sig is malformed")
 	}
+
 	keyAuth, err := KeyAuthorization(ch.Token, jwk)
 	if err != nil {
 		return nil, err
 	}
 
-	switch pub := leaf.PublicKey.(type) {
-	case *ecdsa.PublicKey:
-		if pub.Curve != elliptic.P256() {
-			return nil, NewDetailedError(ErrorBadAttestationStatementType, "unsupported elliptic curve %s", pub.Curve)
-		}
-		sum := sha256.Sum256([]byte(keyAuth))
-		if !ecdsa.VerifyASN1(pub, sum[:], sig) {
-			return nil, NewDetailedError(ErrorBadAttestationStatementType, "failed to validate signature")
-		}
-	case *rsa.PublicKey:
-		sum := sha256.Sum256([]byte(keyAuth))
-		if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, sum[:], sig); err != nil {
-			return nil, NewDetailedError(ErrorBadAttestationStatementType, "failed to validate signature")
-		}
-	case ed25519.PublicKey:
-		if !ed25519.Verify(pub, []byte(keyAuth), sig) {
-			return nil, NewDetailedError(ErrorBadAttestationStatementType, "failed to validate signature")
-		}
-	default:
-		return nil, NewDetailedError(ErrorBadAttestationStatementType, "unsupported public key type %T", pub)
+	// Verify attestation statement sig
+	if err := validateAttestationSignature(leaf, keyAuth, sig); err != nil {
+		return nil, err
 	}
 
 	// Parse attestation data:
@@ -1827,6 +1843,38 @@ func doStepAttestationFormat(_ context.Context, prov Provisioner, ch *Challenge,
 	}
 
 	return data, nil
+}
+
+// validateAttestationSignature verifies that sig is a signature of the key
+// authorization made with the private key of the given attestation certificate.
+func validateAttestationSignature(cert *x509.Certificate, keyAuth string, sig []byte) error {
+	switch pub := cert.PublicKey.(type) {
+	case *ecdsa.PublicKey:
+		if pub.Curve != elliptic.P256() {
+			return NewDetailedError(ErrorBadAttestationStatementType, "unsupported elliptic curve %s", pub.Curve)
+		}
+		sum := sha256.Sum256([]byte(keyAuth))
+		if !ecdsa.VerifyASN1(pub, sum[:], sig) {
+			return NewDetailedError(ErrorBadAttestationStatementType, "failed validating signature")
+		}
+	case *rsa.PublicKey:
+		sum := sha256.Sum256([]byte(keyAuth))
+		if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, sum[:], sig); err != nil {
+			return NewDetailedError(ErrorBadAttestationStatementType, "failed validating signature")
+		}
+	case ed25519.PublicKey:
+		if !ed25519.Verify(pub, []byte(keyAuth), sig) {
+			return NewDetailedError(ErrorBadAttestationStatementType, "failed validating signature")
+		}
+	case *mldsa.PublicKey:
+		if err := mldsa.Verify(pub, []byte(keyAuth), sig, nil); err != nil {
+			return NewDetailedError(ErrorBadAttestationStatementType, "failed validating signature")
+		}
+	default:
+		return NewDetailedError(ErrorBadAttestationStatementType, "unsupported public key type %T", pub)
+	}
+
+	return nil
 }
 
 // searchSerialNumber searches the certificate extensions, looking for a serial
@@ -1880,8 +1928,7 @@ func reverseAddr(ip net.IP) (arpa string) {
 	// Must be IPv6
 	buf := make([]byte, 0, len(ip)*4+len("ip6.arpa."))
 	// Add it, in reverse, to the buffer
-	for i := len(ip) - 1; i >= 0; i-- {
-		v := ip[i]
+	for _, v := range slices.Backward(ip) {
 		buf = append(buf, hexit[v&0xF],
 			'.',
 			hexit[v>>4],

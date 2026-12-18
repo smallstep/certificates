@@ -74,7 +74,7 @@ func (e *NamePolicyEngine) validateNames(dnsNames []string, ips []net.IP, emailA
 			}
 		}
 		if err := checkNameConstraints(DNSNameType, dns, parsedDNS,
-			func(parsedName, constraint interface{}) (bool, error) {
+			func(parsedName, constraint any) (bool, error) {
 				return e.matchDomainConstraint(parsedName.(string), constraint.(string))
 			}, e.permittedDNSDomains, e.excludedDNSDomains); err != nil {
 			return err
@@ -91,7 +91,7 @@ func (e *NamePolicyEngine) validateNames(dnsNames []string, ips []net.IP, emailA
 			}
 		}
 		if err := checkNameConstraints(IPNameType, ip.String(), ip,
-			func(parsedName, constraint interface{}) (bool, error) {
+			func(parsedName, constraint any) (bool, error) {
 				return matchIPConstraint(parsedName.(net.IP), constraint.(*net.IPNet))
 			}, e.permittedIPRanges, e.excludedIPRanges); err != nil {
 			return err
@@ -130,7 +130,7 @@ func (e *NamePolicyEngine) validateNames(dnsNames []string, ips []net.IP, emailA
 		}
 		mailbox.domain = domainASCII
 		if err := checkNameConstraints(EmailNameType, email, mailbox,
-			func(parsedName, constraint interface{}) (bool, error) {
+			func(parsedName, constraint any) (bool, error) {
 				return e.matchEmailConstraint(parsedName.(rfc2821Mailbox), constraint.(string))
 			}, e.permittedEmailAddresses, e.excludedEmailAddresses); err != nil {
 			return err
@@ -151,7 +151,7 @@ func (e *NamePolicyEngine) validateNames(dnsNames []string, ips []net.IP, emailA
 		// TODO(hs): ideally we'd like the uri.String() to be the original contents; now
 		// it's transformed into ASCII. Prevent that here?
 		if err := checkNameConstraints(URINameType, uri.String(), uri,
-			func(parsedName, constraint interface{}) (bool, error) {
+			func(parsedName, constraint any) (bool, error) {
 				return e.matchURIConstraint(parsedName.(*url.URL), constraint.(string))
 			}, e.permittedURIDomains, e.excludedURIDomains); err != nil {
 			return err
@@ -169,7 +169,7 @@ func (e *NamePolicyEngine) validateNames(dnsNames []string, ips []net.IP, emailA
 		}
 		// TODO: some validation? I.e. allowed characters?
 		if err := checkNameConstraints(PrincipalNameType, principal, principal,
-			func(parsedName, constraint interface{}) (bool, error) {
+			func(parsedName, constraint any) (bool, error) {
 				return matchPrincipalConstraint(parsedName.(string), constraint.(string))
 			}, e.permittedPrincipals, e.excludedPrincipals); err != nil {
 			return err
@@ -193,26 +193,48 @@ func (e *NamePolicyEngine) validateCommonName(commonName string) error {
 	}
 
 	if e.numberOfCommonNameConstraints > 0 {
-		// Check the Common Name using its dedicated matcher if constraints have been
-		// configured. If no error is returned from matching, the Common Name was
-		// explicitly allowed and nil is returned immediately.
-		if err := checkNameConstraints(CNNameType, commonName, commonName,
-			func(parsedName, constraint interface{}) (bool, error) {
-				return matchCommonNameConstraint(parsedName.(string), constraint.(string))
-			}, e.permittedCommonNames, e.excludedCommonNames); err == nil {
+		matchCommonName := func(parsedName, constraint any) (bool, error) {
+			return matchCommonNameConstraint(parsedName.(string), constraint.(string))
+		}
+
+		// A Common Name that matches an excluded Common Name is never allowed,
+		// irrespective of any other name constraints that are configured.
+		if err := checkNameConstraints(CNNameType, commonName, commonName, matchCommonName, []string{}, e.excludedCommonNames); err != nil {
+			return err
+		}
+
+		switch {
+		case len(e.permittedCommonNames) > 0:
+			// When permitted Common Names are configured and the Common Name matches
+			// one of them, it's explicitly allowed and doesn't have to adhere to the
+			// other name constraints. When it doesn't match, it isn't rejected here:
+			// it may still be allowed when interpreted as one of the other name types,
+			// so it falls through to be validated against those constraints below.
+			if err := checkNameConstraints(CNNameType, commonName, commonName, matchCommonName, e.permittedCommonNames, []string{}); err == nil {
+				return nil
+			}
+		case e.totalNumberOfConstraints == e.numberOfCommonNameConstraints:
+			// Only excluded Common Names are configured, the Common Name wasn't
+			// excluded and there are no other name constraints to adhere to, so the
+			// Common Name is allowed. This prevents Common Names that can't be
+			// parsed as a DNS from being blocked.
 			return nil
+		default:
+			// The Common Name is neither explicitly excluded nor explicitly permitted as
+			// a Common Name, but other name type constraints exist. It still needs to be
+			// validated against those other name constraints below.
 		}
 	}
 
-	// When an error was returned or when no constraints were configured for Common Names,
-	// the Common Name should be validated against the other types of constraints too,
-	// according to what type it is.
+	// When no constraints were configured for Common Names, or only excluded
+	// Common Names exist in combination with other name type constraints, the
+	// Common Name should be validated against the other types of constraints,
+	// according to what type of name it is.
 	dnsNames, ips, emails, uris := x509util.SplitSANs([]string{commonName})
 
 	err := e.validateNames(dnsNames, ips, emails, uris, []string{})
 
-	var pe *NamePolicyError
-	if errors.As(err, &pe) {
+	if pe, ok := errors.AsType[*NamePolicyError](err); ok {
 		// override the name type with CN
 		pe.NameType = CNNameType
 	}
@@ -226,9 +248,9 @@ func (e *NamePolicyEngine) validateCommonName(commonName string) error {
 func checkNameConstraints(
 	nameType NameType,
 	name string,
-	parsedName interface{},
-	match func(parsedName, constraint interface{}) (match bool, err error),
-	permitted, excluded interface{}) error {
+	parsedName any,
+	match func(parsedName, constraint any) (match bool, err error),
+	permitted, excluded any) error {
 	excludedValue := reflect.ValueOf(excluded)
 
 	for i := 0; i < excludedValue.Len(); i++ {

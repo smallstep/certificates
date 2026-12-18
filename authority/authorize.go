@@ -2,9 +2,7 @@ package authority
 
 import (
 	"context"
-	"crypto/sha256"
 	"crypto/x509"
-	"encoding/hex"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -193,25 +191,36 @@ func (a *Authority) AuthorizeAdminToken(r *http.Request, token string) (*linkedc
 
 // UseToken stores the token to protect against reuse.
 //
-// This method currently ignores most errors coming from the GetTokenID because
-// the token is already validated. But it should specifically ignore the errors
-// provisioner.ErrAllowTokenReuse, provisioner.ErrNotImplemented, and
-// provisioner.ErrTokenFlowNotSupported unless this latter one used in a renewal
-// flow without mTLS.
+// Only provisioner.ErrAllowTokenReuse, provisioner.ErrNotImplemented, and
+// provisioner.ErrTokenFlowNotSupported skip the reuse check, the latter only in
+// a renewal flow without mTLS. Any other error from GetTokenID, such as a renew
+// token presented to a provisioner that can't parse it, falls back to an
+// identifier derived from the token itself, so it never disables the check.
 func (a *Authority) UseToken(ctx context.Context, token string, prov provisioner.Interface) error {
 	reuseKey, err := prov.GetTokenID(token)
-	if err != nil {
+	switch {
+	case err == nil:
+	case errors.Is(err, provisioner.ErrTokenFlowNotSupported):
 		// Fail on ErrTokenFlowNotSupported but allow x5cInsecure renew token
-		if errors.Is(err, provisioner.ErrTokenFlowNotSupported) && provisioner.RenewMethod != provisioner.MethodFromContext(ctx) {
+		if provisioner.RenewMethod != provisioner.MethodFromContext(ctx) {
 			return errs.BadRequest("token flow is not supported")
 		}
-
 		return nil
+	case errors.Is(err, provisioner.ErrAllowTokenReuse), errors.Is(err, provisioner.ErrNotImplemented):
+		return nil
+	default:
+		reuseKey = ""
 	}
 
+	// Provisioners that cannot derive an identifier from the claims (e.g. an
+	// OIDC token without a nonce) fall back to an identifier derived from the
+	// token itself. It must be computed from the canonical encoding of the
+	// token, as the same signed token has multiple valid spellings. A token
+	// that can't be canonicalized is rejected rather than accepted unchecked.
 	if reuseKey == "" {
-		sum := sha256.Sum256([]byte(token))
-		reuseKey = strings.ToLower(hex.EncodeToString(sum[:]))
+		if reuseKey, err = provisioner.TokenID(token); err != nil {
+			return errs.UnauthorizedErr(err, errs.WithMessage("error validating token"))
+		}
 	}
 
 	ok, err := a.db.UseToken(reuseKey, token)
@@ -228,7 +237,7 @@ func (a *Authority) UseToken(ctx context.Context, token string, prov provisioner
 // Authorize grabs the method from the context and authorizes the request by
 // validating the one-time-token.
 func (a *Authority) Authorize(ctx context.Context, token string) ([]provisioner.SignOption, error) {
-	var opts = []interface{}{errs.WithKeyVal("token", token)}
+	var opts = []any{errs.WithKeyVal("token", token)}
 
 	switch m := provisioner.MethodFromContext(ctx); m {
 	case provisioner.SignMethod, provisioner.SignIdentityMethod:
@@ -257,7 +266,7 @@ func (a *Authority) Authorize(ctx context.Context, token string) ([]provisioner.
 		_, signOpts, err := a.authorizeSSHRekey(ctx, token)
 		return signOpts, errs.Wrap(http.StatusInternalServerError, err, "authority.Authorize", opts...)
 	default:
-		return nil, errs.InternalServer("authority.Authorize; method %d is not supported", append([]interface{}{m}, opts...)...)
+		return nil, errs.InternalServer("authority.Authorize; method %d is not supported", append([]any{m}, opts...)...)
 	}
 }
 
@@ -305,7 +314,7 @@ func (a *Authority) authorizeRevoke(ctx context.Context, token string) error {
 // TODO(mariano): should we authorize by default?
 func (a *Authority) authorizeRenew(ctx context.Context, cert *x509.Certificate) (provisioner.Interface, error) {
 	serial := cert.SerialNumber.String()
-	var opts = []interface{}{errs.WithKeyVal("serialNumber", serial)}
+	var opts = []any{errs.WithKeyVal("serialNumber", serial)}
 
 	isRevoked, err := a.IsRevoked(serial)
 	if err != nil {

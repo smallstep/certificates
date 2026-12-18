@@ -8,10 +8,12 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
 	"strings"
 
 	"go.step.sm/crypto/jose"
 	"go.step.sm/crypto/keyutil"
+	"go.step.sm/crypto/mldsa"
 
 	"github.com/smallstep/certificates/acme"
 	"github.com/smallstep/certificates/api/render"
@@ -23,7 +25,7 @@ type nextHTTP = func(http.ResponseWriter, *http.Request)
 
 func logNonce(w http.ResponseWriter, nonce string) {
 	if rl, ok := w.(logging.ResponseLogger); ok {
-		m := map[string]interface{}{
+		m := map[string]any{
 			"nonce": nonce,
 		}
 		rl.WithFields(m)
@@ -82,22 +84,33 @@ func verifyContentType(next nextHTTP) nextHTTP {
 		}
 
 		ct := r.Header.Get("Content-Type")
-		for _, e := range expected {
-			if ct == e {
-				next(w, r)
-				return
-			}
+		if slices.Contains(expected, ct) {
+			next(w, r)
+			return
 		}
 		render.Error(w, r, acme.NewError(acme.ErrorMalformedType,
 			"expected content-type to be in %s, but got %s", expected, ct))
 	}
 }
 
+// maxRequestBodySize is the maximum size of an ACME request body. The body is
+// buffered in memory before the request is authenticated, so this limit bounds
+// the memory an unauthenticated client can make the CA allocate per request.
+// ACME request bodies are small; the largest are order finalizations carrying a
+// CSR, which stay well below this limit.
+const maxRequestBodySize = 2 << 20 // 2 MiB
+
 // parseJWS is a middleware that parses a request body into a JSONWebSignature struct.
 func parseJWS(next nextHTTP) nextHTTP {
 	return func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(r.Body)
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBodySize))
 		if err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				render.Error(w, r, acme.NewError(acme.ErrorMalformedType,
+					"request body exceeds maximum size of %d bytes", maxRequestBodySize))
+				return
+			}
 			render.Error(w, r, acme.WrapErrorISE(err, "failed to read request body"))
 			return
 		}
@@ -175,6 +188,21 @@ func validateJWS(next nextHTTP) nextHTTP {
 			}
 		case jose.ES256, jose.ES384, jose.ES512, jose.EdDSA:
 			// we good
+		case jose.MLDSA44, jose.MLDSA65, jose.MLDSA87:
+			// ML-DSA account keys (RFC 9964). The "alg" names the parameter
+			// set, so a key of another set (or type) cannot be used with it.
+			if !mldsa.Supported {
+				render.Error(w, r, acme.NewError(acme.ErrorBadSignatureAlgorithmType, "unsuitable algorithm: %s", hdr.Algorithm))
+				return
+			}
+			if hdr.JSONWebKey != nil {
+				k, ok := hdr.JSONWebKey.Key.(*mldsa.PublicKey)
+				if !ok || k.Parameters().String() != hdr.Algorithm {
+					render.Error(w, r, acme.NewError(acme.ErrorMalformedType,
+						"jws key type and algorithm do not match"))
+					return
+				}
+			}
 		default:
 			render.Error(w, r, acme.NewError(acme.ErrorBadSignatureAlgorithmType, "unsuitable algorithm: %s", hdr.Algorithm))
 			return

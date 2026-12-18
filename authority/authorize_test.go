@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"golang.org/x/crypto/ssh"
 
 	"go.step.sm/crypto/jose"
@@ -24,12 +25,13 @@ import (
 	"go.step.sm/crypto/randutil"
 	"go.step.sm/crypto/x509util"
 
-	"github.com/google/uuid"
 	"github.com/smallstep/assert"
 	"github.com/smallstep/certificates/api/render"
 	"github.com/smallstep/certificates/authority/provisioner"
 	"github.com/smallstep/certificates/db"
 	"github.com/smallstep/certificates/errs"
+
+	"github.com/smallstep/certificates/authority/internal/sshtest"
 )
 
 var testAudiences = provisioner.Audiences{
@@ -86,7 +88,7 @@ func generateToken(sub, iss, aud string, sans []string, iat time.Time, jwk *jose
 		},
 		SANS: sans,
 	}
-	return jose.Signed(sig).Claims(claims).CompactSerialize()
+	return jose.Signed(sig).Claims(claims).Serialize()
 }
 
 func generateCustomToken(sub, iss, aud string, jwk *jose.JSONWebKey, extraHeaders, extraClaims map[string]any) (string, error) {
@@ -119,7 +121,7 @@ func generateCustomToken(sub, iss, aud string, jwk *jose.JSONWebKey, extraHeader
 		Audience:  []string{aud},
 	}
 
-	return jose.Signed(sig).Claims(claims).Claims(extraClaims).CompactSerialize()
+	return jose.Signed(sig).Claims(claims).Claims(extraClaims).Serialize()
 }
 
 func TestAuthority_authorizeToken(t *testing.T) {
@@ -162,7 +164,7 @@ func TestAuthority_authorizeToken(t *testing.T) {
 				Audience:  validAudience,
 				ID:        "43",
 			}
-			raw, err := jose.Signed(sig).Claims(cl).CompactSerialize()
+			raw, err := jose.Signed(sig).Claims(cl).Serialize()
 			assert.FatalError(t, err)
 			return &authorizeTest{
 				auth:  a,
@@ -184,7 +186,7 @@ func TestAuthority_authorizeToken(t *testing.T) {
 				(&jose.SignerOptions{}).WithType("JWT").WithHeader("kid", "foo"))
 			assert.FatalError(t, err)
 
-			raw, err := jose.Signed(_sig).Claims(cl).CompactSerialize()
+			raw, err := jose.Signed(_sig).Claims(cl).Serialize()
 			assert.FatalError(t, err)
 			return &authorizeTest{
 				auth:  a,
@@ -203,7 +205,7 @@ func TestAuthority_authorizeToken(t *testing.T) {
 				Audience:  []string{"acme/acme"},
 				ID:        "45",
 			}
-			raw, err := jose.Signed(sig).Claims(cl).CompactSerialize()
+			raw, err := jose.Signed(sig).Claims(cl).Serialize()
 			assert.FatalError(t, err)
 			return &authorizeTest{
 				auth:  a,
@@ -221,7 +223,7 @@ func TestAuthority_authorizeToken(t *testing.T) {
 				Audience:  validAudience,
 				ID:        "43",
 			}
-			raw, err := jose.Signed(sig).Claims(cl).CompactSerialize()
+			raw, err := jose.Signed(sig).Claims(cl).Serialize()
 			assert.FatalError(t, err)
 			return &authorizeTest{
 				auth:  a,
@@ -238,7 +240,7 @@ func TestAuthority_authorizeToken(t *testing.T) {
 				Audience:  validAudience,
 				ID:        "43",
 			}
-			raw, err := jose.Signed(sig).Claims(cl).CompactSerialize()
+			raw, err := jose.Signed(sig).Claims(cl).Serialize()
 			assert.FatalError(t, err)
 			_, err = _a.authorizeToken(context.Background(), raw)
 			assert.FatalError(t, err)
@@ -257,7 +259,7 @@ func TestAuthority_authorizeToken(t *testing.T) {
 				Expiry:    jose.NewNumericDate(now.Add(time.Minute)),
 				Audience:  validAudience,
 			}
-			raw, err := jose.Signed(sig).Claims(cl).CompactSerialize()
+			raw, err := jose.Signed(sig).Claims(cl).Serialize()
 			assert.FatalError(t, err)
 			return &authorizeTest{
 				auth:  a,
@@ -273,7 +275,7 @@ func TestAuthority_authorizeToken(t *testing.T) {
 				Expiry:    jose.NewNumericDate(now.Add(time.Minute)),
 				Audience:  validAudience,
 			}
-			raw, err := jose.Signed(sig).Claims(cl).CompactSerialize()
+			raw, err := jose.Signed(sig).Claims(cl).Serialize()
 			assert.FatalError(t, err)
 			_, err = _a.authorizeToken(context.Background(), raw)
 			assert.FatalError(t, err)
@@ -300,7 +302,7 @@ func TestAuthority_authorizeToken(t *testing.T) {
 				Audience:  validAudience,
 				ID:        "43",
 			}
-			raw, err := jose.Signed(sig).Claims(cl).CompactSerialize()
+			raw, err := jose.Signed(sig).Claims(cl).Serialize()
 			assert.FatalError(t, err)
 			return &authorizeTest{
 				auth:  _a,
@@ -323,7 +325,7 @@ func TestAuthority_authorizeToken(t *testing.T) {
 				Audience:  validAudience,
 				ID:        "43",
 			}
-			raw, err := jose.Signed(sig).Claims(cl).CompactSerialize()
+			raw, err := jose.Signed(sig).Claims(cl).Serialize()
 			assert.FatalError(t, err)
 			return &authorizeTest{
 				auth:  _a,
@@ -348,7 +350,7 @@ func TestAuthority_authorizeToken(t *testing.T) {
 				Audience:  validAudience,
 				ID:        "43",
 			}
-			raw, err := jose.Signed(sig).Claims(cl).CompactSerialize()
+			raw, err := jose.Signed(sig).Claims(cl).Serialize()
 			assert.FatalError(t, err)
 			return &authorizeTest{
 				auth:  _a,
@@ -366,7 +368,7 @@ func TestAuthority_authorizeToken(t *testing.T) {
 				Audience:  validAudience,
 				ID:        uuid.NewString(),
 			}
-			raw, err := jose.Signed(sig).Claims(cl).CompactSerialize()
+			raw, err := jose.Signed(sig).Claims(cl).Serialize()
 			assert.FatalError(t, err)
 			return &authorizeTest{
 				auth:  a,
@@ -437,7 +439,7 @@ func TestAuthority_authorizeRevoke(t *testing.T) {
 				Audience:  validAudience,
 				ID:        "43",
 			}
-			raw, err := jose.Signed(sig).Claims(cl).CompactSerialize()
+			raw, err := jose.Signed(sig).Claims(cl).Serialize()
 			assert.FatalError(t, err)
 			return &authorizeTest{
 				auth:  a,
@@ -455,7 +457,7 @@ func TestAuthority_authorizeRevoke(t *testing.T) {
 				Audience:  validAudience,
 				ID:        "44",
 			}
-			raw, err := jose.Signed(sig).Claims(cl).CompactSerialize()
+			raw, err := jose.Signed(sig).Claims(cl).Serialize()
 			assert.FatalError(t, err)
 			return &authorizeTest{
 				auth:  a,
@@ -521,7 +523,7 @@ func TestAuthority_authorizeSign(t *testing.T) {
 				Audience:  validAudience,
 				ID:        "43",
 			}
-			raw, err := jose.Signed(sig).Claims(cl).CompactSerialize()
+			raw, err := jose.Signed(sig).Claims(cl).Serialize()
 			assert.FatalError(t, err)
 			return &authorizeTest{
 				auth:  a,
@@ -539,7 +541,7 @@ func TestAuthority_authorizeSign(t *testing.T) {
 				Audience:  validAudience,
 				ID:        "44",
 			}
-			raw, err := jose.Signed(sig).Claims(cl).CompactSerialize()
+			raw, err := jose.Signed(sig).Claims(cl).Serialize()
 			assert.FatalError(t, err)
 			return &authorizeTest{
 				auth:  a,
@@ -617,7 +619,7 @@ func TestAuthority_Authorize(t *testing.T) {
 				Audience:  testAudiences.Sign,
 				ID:        "1",
 			}
-			token, err := jose.Signed(sig).Claims(cl).CompactSerialize()
+			token, err := jose.Signed(sig).Claims(cl).Serialize()
 			assert.FatalError(t, err)
 			return &authorizeTest{
 				auth:  a,
@@ -643,7 +645,7 @@ func TestAuthority_Authorize(t *testing.T) {
 				Audience:  testAudiences.Revoke,
 				ID:        "2",
 			}
-			token, err := jose.Signed(sig).Claims(cl).CompactSerialize()
+			token, err := jose.Signed(sig).Claims(cl).Serialize()
 			assert.FatalError(t, err)
 			return &authorizeTest{
 				auth:  a,
@@ -710,8 +712,7 @@ func TestAuthority_Authorize(t *testing.T) {
 			sshSigner, err := ssh.NewSignerFromSigner(signer)
 			assert.FatalError(t, err)
 
-			cert, _jwk, err := createSSHCert(&ssh.Certificate{CertType: ssh.HostCert}, sshSigner)
-			assert.FatalError(t, err)
+			cert, _jwk := sshtest.CreateCertificate(t, &ssh.Certificate{CertType: ssh.HostCert}, sshSigner)
 
 			p, ok := a.provisioners.Load("sshpop/sshpop")
 			assert.Fatal(t, ok, "sshpop provisioner not found in test authority")
@@ -743,7 +744,7 @@ func TestAuthority_Authorize(t *testing.T) {
 				Audience:  testAudiences.SSHRevoke,
 				ID:        "3",
 			}
-			token, err := jose.Signed(sig).Claims(cl).CompactSerialize()
+			token, err := jose.Signed(sig).Claims(cl).Serialize()
 			assert.FatalError(t, err)
 			return &authorizeTest{
 				auth:  a,
@@ -780,8 +781,7 @@ func TestAuthority_Authorize(t *testing.T) {
 			sshSigner, err := ssh.NewSignerFromSigner(signer)
 			assert.FatalError(t, err)
 
-			cert, _jwk, err := createSSHCert(&ssh.Certificate{CertType: ssh.HostCert}, sshSigner)
-			assert.FatalError(t, err)
+			cert, _jwk := sshtest.CreateCertificate(t, &ssh.Certificate{CertType: ssh.HostCert}, sshSigner)
 
 			p, ok := a.provisioners.Load("sshpop/sshpop")
 			assert.Fatal(t, ok, "sshpop provisioner not found in test authority")
@@ -1008,29 +1008,7 @@ func generateSSHToken(sub, iss, aud string, iat time.Time, sshOpts *provisioner.
 			SSH: sshOpts,
 		},
 	}
-	return jose.Signed(sig).Claims(claims).CompactSerialize()
-}
-
-func createSSHCert(cert *ssh.Certificate, signer ssh.Signer) (*ssh.Certificate, *jose.JSONWebKey, error) {
-	now := time.Now()
-	jwk, err := jose.GenerateJWK("EC", "P-256", "ES256", "sig", "foo", 0)
-	if err != nil {
-		return nil, nil, err
-	}
-	cert.Key, err = ssh.NewPublicKey(jwk.Public().Key)
-	if err != nil {
-		return nil, nil, err
-	}
-	if cert.ValidAfter == 0 {
-		cert.ValidAfter = uint64(now.Unix())
-	}
-	if cert.ValidBefore == 0 {
-		cert.ValidBefore = uint64(now.Add(time.Hour).Unix())
-	}
-	if err := cert.SignCert(rand.Reader, signer); err != nil {
-		return nil, nil, err
-	}
-	return cert, jwk, nil
+	return jose.Signed(sig).Claims(claims).Serialize()
 }
 
 func TestAuthority_authorizeSSHSign(t *testing.T) {
@@ -1072,7 +1050,7 @@ func TestAuthority_authorizeSSHSign(t *testing.T) {
 				Audience:  validAudience,
 				ID:        "43",
 			}
-			raw, err := jose.Signed(sig).Claims(cl).CompactSerialize()
+			raw, err := jose.Signed(sig).Claims(cl).Serialize()
 			assert.FatalError(t, err)
 			return &authorizeTest{
 				auth:  a,
@@ -1123,8 +1101,7 @@ func TestAuthority_authorizeSSHRenew(t *testing.T) {
 		assert.Fatal(t, ok, "could not cast ssh signing key to crypto signer")
 		sshSigner, err := ssh.NewSignerFromSigner(signer)
 		assert.FatalError(t, err)
-		cert, jwk, err := createSSHCert(&ssh.Certificate{CertType: ssh.HostCert}, sshSigner)
-		assert.FatalError(t, err)
+		cert, jwk := sshtest.CreateCertificate(t, &ssh.Certificate{CertType: ssh.HostCert}, sshSigner)
 		token, err := generateToken("foo", p.GetName(), testAudiences.SSHRenew[0]+"#sshpop/sshpop", []string{"foo.smallstep.com"}, now, jwk, withSSHPOPFile(cert))
 		assert.FatalError(t, err)
 		return cert, token
@@ -1166,7 +1143,7 @@ func TestAuthority_authorizeSSHRenew(t *testing.T) {
 				Audience:  testAudiences.SSHRenew,
 				ID:        "43",
 			}
-			raw, err := jose.Signed(sig).Claims(cl).CompactSerialize()
+			raw, err := jose.Signed(sig).Claims(cl).Serialize()
 			assert.FatalError(t, err)
 			return &authorizeTest{
 				auth:  a,
@@ -1274,7 +1251,7 @@ func TestAuthority_authorizeSSHRevoke(t *testing.T) {
 				Audience:  testAudiences.SSHRevoke,
 				ID:        "43",
 			}
-			raw, err := jose.Signed(sig).Claims(cl).CompactSerialize()
+			raw, err := jose.Signed(sig).Claims(cl).Serialize()
 			assert.FatalError(t, err)
 			return &authorizeTest{
 				auth:  a,
@@ -1291,8 +1268,7 @@ func TestAuthority_authorizeSSHRevoke(t *testing.T) {
 			sshSigner, err := ssh.NewSignerFromSigner(signer)
 			assert.FatalError(t, err)
 
-			cert, _jwk, err := createSSHCert(&ssh.Certificate{CertType: ssh.HostCert}, sshSigner)
-			assert.FatalError(t, err)
+			cert, _jwk := sshtest.CreateCertificate(t, &ssh.Certificate{CertType: ssh.HostCert}, sshSigner)
 
 			p, ok := a.provisioners.Load("sshpop/sshpop")
 			assert.Fatal(t, ok, "sshpop provisioner not found in test authority")
@@ -1366,7 +1342,7 @@ func TestAuthority_authorizeSSHRekey(t *testing.T) {
 				Audience:  testAudiences.SSHRekey,
 				ID:        "43",
 			}
-			raw, err := jose.Signed(sig).Claims(cl).CompactSerialize()
+			raw, err := jose.Signed(sig).Claims(cl).Serialize()
 			assert.FatalError(t, err)
 			return &authorizeTest{
 				auth:  a,
@@ -1383,8 +1359,7 @@ func TestAuthority_authorizeSSHRekey(t *testing.T) {
 			sshSigner, err := ssh.NewSignerFromSigner(signer)
 			assert.FatalError(t, err)
 
-			cert, _jwk, err := createSSHCert(&ssh.Certificate{CertType: ssh.HostCert}, sshSigner)
-			assert.FatalError(t, err)
+			cert, _jwk := sshtest.CreateCertificate(t, &ssh.Certificate{CertType: ssh.HostCert}, sshSigner)
 
 			p, ok := a.provisioners.Load("sshpop/sshpop")
 			assert.Fatal(t, ok, "sshpop provisioner not found in test authority")
@@ -1463,7 +1438,7 @@ func TestAuthority_AuthorizeRenewToken(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s, err := jose.Signed(sig).Claims(claims).CompactSerialize()
+		s, err := jose.Signed(sig).Claims(claims).Serialize()
 		if err != nil {
 			t.Fatal(err)
 		}
