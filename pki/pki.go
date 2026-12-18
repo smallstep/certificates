@@ -532,6 +532,7 @@ func (p *PKI) GenerateRootCertificate(name, org, resource string, pass []byte) (
 		Name:     resource + "-Root-CA",
 		Type:     apiv1.RootCA,
 		Lifetime: 10 * 365 * 24 * time.Hour,
+		Backdate: authconfig.DefaultBackdate,
 		CreateKey: &apiv1.CreateKeyRequest{
 			Name:               p.RootKey[0],
 			SignatureAlgorithm: p.options.signatureAlgorithm,
@@ -593,6 +594,7 @@ func (p *PKI) GenerateIntermediateCertificate(name, org, resource string, parent
 		Name:     resource + "-Intermediate-CA",
 		Type:     apiv1.IntermediateCA,
 		Lifetime: 10 * 365 * 24 * time.Hour,
+		Backdate: authconfig.DefaultBackdate,
 		CreateKey: &apiv1.CreateKeyRequest{
 			Name:               p.IntermediateKey,
 			SignatureAlgorithm: p.options.signatureAlgorithm,
