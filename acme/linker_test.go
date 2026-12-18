@@ -243,6 +243,20 @@ func TestLinker_LinkOrder(t *testing.T) {
 	}
 }
 
+func BenchmarkLinkOrder(b *testing.B) {
+	ctx := NewProvisionerContext(b.Context(), &provisioner.ACME{Name: "acme"})
+	l := NewLinker("ca.example.org", "acme")
+	o := &Order{
+		ID:               "0123456789abcdef0123456789abcdef",
+		AuthorizationIDs: []string{"123456789abcdef0123456789abcdef0", "23456789abcdef0123456789abcdef01"},
+		CertificateID:    "3456789abcdef0123456789abcdef012",
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		l.LinkOrder(ctx, o)
+	}
+}
+
 func TestLinker_LinkAccount(t *testing.T) {
 	baseURL := &url.URL{Scheme: "https", Host: "test.ca.smallstep.com"}
 	prov := mockProvisioner(t)
