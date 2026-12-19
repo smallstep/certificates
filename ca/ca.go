@@ -616,23 +616,110 @@ func (ca *CA) Reload() error {
 		return fmt.Errorf("error reloading ca: %w", err)
 	}
 
-	if ca.insecureSrv != nil {
-		if err = ca.insecureSrv.Reload(newCA.insecureSrv); err != nil {
-			logContinue("Reload failed because insecure server could not be replaced.")
-			return fmt.Errorf("error reloading insecure server: %w", err)
+	type serverTransition struct {
+		name     string
+		field    **server.Server
+		oldSrv   *server.Server
+		newSrv   *server.Server
+		prevSrv  *server.Server
+		ln       net.Listener
+		started  bool
+		reloaded bool
+	}
+
+	transitions := []*serverTransition{
+		{name: "insecure server", field: &ca.insecureSrv, oldSrv: ca.insecureSrv, newSrv: newCA.insecureSrv},
+		{name: "metrics server", field: &ca.metricsSrv, oldSrv: ca.metricsSrv, newSrv: newCA.metricsSrv},
+		{name: "server", field: &ca.srv, oldSrv: ca.srv, newSrv: newCA.srv},
+	}
+
+	closePrepared := func() {
+		for _, tr := range transitions {
+			if tr.ln != nil {
+				_ = tr.ln.Close()
+				tr.ln = nil
+			}
 		}
 	}
 
-	if ca.metricsSrv != nil {
-		if err = ca.metricsSrv.Reload(newCA.metricsSrv); err != nil {
-			logContinue("Reload failed because metrics server could not be replaced.")
-			return fmt.Errorf("error reloading metrics server: %w", err)
+	// Phase 1: prepare listeners for all started or reloaded servers before
+	// modifying any running listener.
+	for _, tr := range transitions {
+		switch {
+		case tr.oldSrv == nil && tr.newSrv != nil:
+			ln, err := net.Listen("tcp", tr.newSrv.Addr)
+			if err != nil {
+				closePrepared()
+				logContinue(fmt.Sprintf("Reload failed because %s could not be replaced.", tr.name))
+				return fmt.Errorf("error reloading %s: %w", tr.name, err)
+			}
+			tr.ln = ln
+		case tr.oldSrv != nil && tr.newSrv != nil:
+			tr.prevSrv = tr.oldSrv.Snapshot()
+			ln, err := tr.oldSrv.PrepareReload(tr.newSrv)
+			if err != nil {
+				closePrepared()
+				logContinue(fmt.Sprintf("Reload failed because %s could not be replaced.", tr.name))
+				return fmt.Errorf("error reloading %s: %w", tr.name, err)
+			}
+			tr.ln = ln
 		}
 	}
 
-	if err = ca.srv.Reload(newCA.srv); err != nil {
-		logContinue("Reload failed because server could not be replaced.")
-		return fmt.Errorf("error reloading server: %w", err)
+	rollbackCommitted := func() {
+		for i := len(transitions) - 1; i >= 0; i-- {
+			tr := transitions[i]
+			switch {
+			case tr.started:
+				if err := tr.newSrv.Shutdown(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+					log.Printf("error rolling back newly started %s: %v", tr.name, err)
+				}
+				*tr.field = nil
+			case tr.reloaded:
+				if err := tr.oldSrv.Reload(tr.prevSrv); err != nil {
+					log.Printf("error rolling back %s: %v", tr.name, err)
+				}
+			}
+		}
+	}
+
+	// Phase 2: start newly added servers and swap reloaded servers. Roll back
+	// any committed transition if a subsequent commit fails.
+	for _, tr := range transitions {
+		switch {
+		case tr.oldSrv == nil && tr.newSrv != nil:
+			ln := tr.ln
+			tr.ln = nil
+			errCh := tr.newSrv.ServeAsync(ln)
+			go func(name string, ch <-chan error) {
+				if err := <-ch; err != nil && !errors.Is(err, http.ErrServerClosed) {
+					log.Printf("unexpected error running %s: %v", name, err)
+				}
+			}(tr.name, errCh)
+			*tr.field = tr.newSrv
+			tr.started = true
+		case tr.oldSrv != nil && tr.newSrv != nil:
+			ln := tr.ln
+			tr.ln = nil
+			if err := tr.oldSrv.CommitReload(tr.newSrv, ln); err != nil {
+				closePrepared()
+				rollbackCommitted()
+				logContinue(fmt.Sprintf("Reload failed because %s could not be replaced.", tr.name))
+				return fmt.Errorf("error reloading %s: %w", tr.name, err)
+			}
+			tr.reloaded = true
+		}
+	}
+
+	// Phase 3: shut down removed optional servers only after every start and
+	// reload has succeeded.
+	for _, tr := range transitions {
+		if tr.oldSrv != nil && tr.newSrv == nil {
+			if err := tr.oldSrv.Shutdown(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("error shutting down removed %s: %v", tr.name, err)
+			}
+			*tr.field = nil
+		}
 	}
 
 	// 1. Stop previous renewer
