@@ -47,19 +47,23 @@ type openIDPayload struct {
 	AtHash          string   `json:"at_hash"`
 	AuthorizedParty string   `json:"azp"`
 	Email           string   `json:"email"`
-	EmailVerified   bool     `json:"email_verified"`
+	EmailVerified   *bool    `json:"email_verified"`
 	Hd              string   `json:"hd"`
 	Nonce           string   `json:"nonce"`
 	Groups          []string `json:"groups"`
 }
 
 func (o *openIDPayload) IsAdmin(admins []string) bool {
-	if o.Email != "" {
-		email := sanitizeEmail(o.Email)
-		for _, e := range admins {
-			if email == sanitizeEmail(e) {
-				return true
-			}
+	// Require an admin to have an email
+	if o.Email == "" {
+		return false
+	}
+
+	// Check if the email is an admin.
+	email := sanitizeEmail(o.Email)
+	for _, e := range admins {
+		if email == sanitizeEmail(e) {
+			return true
 		}
 	}
 
@@ -214,9 +218,9 @@ func (o *OIDC) ValidatePayload(p openIDPayload) error {
 	// According to "rfc7519 JSON Web Token" acceptable skew should be no more
 	// than a few minutes.
 	if err := p.ValidateWithLeeway(jose.Expected{
-		Issuer:   o.configuration.Issuer,
-		Audience: jose.Audience{o.ClientID},
-		Time:     time.Now().UTC(),
+		Issuer:      o.configuration.Issuer,
+		AnyAudience: jose.Audience{o.ClientID},
+		Time:        time.Now().UTC(),
 	}, time.Minute); err != nil {
 		return errs.Wrap(http.StatusUnauthorized, err, "validatePayload: failed to validate oidc token payload")
 	}
@@ -226,18 +230,26 @@ func (o *OIDC) ValidatePayload(p openIDPayload) error {
 		return errs.Unauthorized("validatePayload: failed to validate oidc token payload: invalid azp")
 	}
 
-	// Validate domains (case-insensitive)
-	if p.Email != "" && len(o.Domains) > 0 && !p.IsAdmin(o.Admins) {
-		email := sanitizeEmail(p.Email)
-		var found bool
-		for _, d := range o.Domains {
-			if strings.HasSuffix(email, "@"+strings.ToLower(d)) {
-				found = true
-				break
-			}
+	// Validate email related properties
+	if p.Email != "" {
+		// Require email verified if present
+		if p.EmailVerified != nil && !*p.EmailVerified {
+			return errs.Unauthorized("validatePayload: failed to validate oidc token payload: email is not verified")
 		}
-		if !found {
-			return errs.Unauthorized("validatePayload: failed to validate oidc token payload: email %q is not allowed", p.Email)
+
+		// Validate domains (case-insensitive)
+		if len(o.Domains) > 0 && !p.IsAdmin(o.Admins) {
+			email := sanitizeEmail(p.Email)
+			var found bool
+			for _, d := range o.Domains {
+				if strings.HasSuffix(email, "@"+strings.ToLower(d)) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return errs.Unauthorized("validatePayload: failed to validate oidc token payload: email %q is not allowed", p.Email)
+			}
 		}
 	}
 
