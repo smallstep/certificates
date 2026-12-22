@@ -3,7 +3,7 @@ module github.com/smallstep/certificates
 go 1.26.0
 
 require (
-	cloud.google.com/go/longrunning v1.5.0
+	cloud.google.com/go/longrunning v1.6.0
 	cloud.google.com/go/security v1.30.0
 	github.com/Masterminds/sprig/v3 v3.3.0
 	github.com/ccoveille/go-safecast/v2 v2.1.2
