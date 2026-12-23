@@ -97,8 +97,10 @@ func (ap ProblemType) String() string {
 		return "dns"
 	case ErrorExternalAccountRequiredType:
 		return "externalAccountRequired"
-	case ErrorInvalidContactType:
+	case ErrorIncorrectResponseType:
 		return "incorrectResponse"
+	case ErrorInvalidContactType:
+		return "invalidContact"
 	case ErrorMalformedType:
 		return "malformed"
 	case ErrorOrderNotReadyType:
@@ -237,7 +239,11 @@ var (
 			status:  400,
 		},
 		ErrorNotImplementedType: {
-			typ:     officialACMEPrefix + ErrorRejectedIdentifierType.String(),
+			// The IANA ACME error registry has no type for an unimplemented
+			// operation, and RFC 8555 section 6.7 forbids the ACME URN namespace
+			// for unregistered types. "about:blank" (RFC 9457 section 4.2.1)
+			// means the problem is described by the HTTP status code alone.
+			typ:     "about:blank",
 			details: "The requested operation is not implemented",
 			status:  501,
 		},

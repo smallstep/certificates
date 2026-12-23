@@ -52,3 +52,23 @@ func TestError_WithAdditionalErrorDetail(t *testing.T) {
 		})
 	}
 }
+
+func TestNewError_ProblemTypes(t *testing.T) {
+	tests := []struct {
+		pt         ProblemType
+		wantType   string
+		wantStatus int
+	}{
+		{ErrorIncorrectResponseType, "urn:ietf:params:acme:error:incorrectResponse", 400},
+		{ErrorInvalidContactType, "urn:ietf:params:acme:error:invalidContact", 400},
+		{ErrorRejectedIdentifierType, "urn:ietf:params:acme:error:rejectedIdentifier", 400},
+		{ErrorNotImplementedType, "about:blank", 501},
+	}
+	for _, tt := range tests {
+		t.Run(tt.pt.String(), func(t *testing.T) {
+			err := NewError(tt.pt, "error")
+			assert.Equal(t, tt.wantType, err.Type)
+			assert.Equal(t, tt.wantStatus, err.Status)
+		})
+	}
+}
