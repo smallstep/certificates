@@ -411,13 +411,25 @@ func TestCheckDialAddress(t *testing.T) {
 	assert.NoError(t, checkDialAddress("tcp6", "[2606:2800:220:1:248:1893:25c8:1946]:443", nil))
 
 	// Instance metadata services, including the IPv4-mapped IPv6 spelling of
-	// the address and the remainder of the link-local ranges around them.
+	// the address and the remainder of the blocks around them.
 	assert.Error(t, checkDialAddress("tcp4", "169.254.169.254:80", nil))
-	assert.Error(t, checkDialAddress("tcp4", "169.254.0.1:80", nil))
+	assert.Error(t, checkDialAddress("tcp4", "169.254.169.1:80", nil))
+	assert.Error(t, checkDialAddress("tcp4", "169.254.170.2:80", nil))
+	assert.Error(t, checkDialAddress("tcp4", "169.254.170.23:80", nil))
+	assert.Error(t, checkDialAddress("tcp4", "169.254.0.23:80", nil))
+	assert.Error(t, checkDialAddress("tcp4", "169.254.42.42:80", nil))
 	assert.Error(t, checkDialAddress("tcp6", "[::ffff:169.254.169.254]:80", nil))
 	assert.Error(t, checkDialAddress("tcp6", "[fd00:ec2::254]:80", nil))
 	assert.Error(t, checkDialAddress("tcp6", "[fd00:c1::a9fe:a9fe]:80", nil))
+	assert.Error(t, checkDialAddress("tcp6", "[fd20:ce::254]:80", nil))
+	assert.Error(t, checkDialAddress("tcp6", "[fd00:42::42]:80", nil))
 	assert.Error(t, checkDialAddress("tcp6", "[fe80::1]:80", nil))
+
+	// The rest of IPv4 link-local stays reachable, because container runtimes use it.
+	assert.NoError(t, checkDialAddress("tcp4", "169.254.1.2:443", nil))
+	assert.NoError(t, checkDialAddress("tcp4", "169.254.0.1:80", nil))
+	assert.NoError(t, checkDialAddress("tcp4", "169.254.0.24:80", nil))
+	assert.NoError(t, checkDialAddress("tcp6", "[::ffff:169.254.1.2]:443", nil))
 
 	// net.Dialer hands the control function TCPAddr.String(), zone included, so
 	// the zoned spelling is the one a link-local target actually dials with.
@@ -432,11 +444,13 @@ func TestCheckDialAddress(t *testing.T) {
 	// Metadata services that do not live on a link-local address.
 	assert.Error(t, checkDialAddress("tcp4", "100.100.100.200:80", nil)) // Alibaba Cloud
 	assert.Error(t, checkDialAddress("tcp4", "168.63.129.16:80", nil))   // Azure WireServer
+	assert.Error(t, checkDialAddress("tcp4", "192.0.0.192:80", nil))     // Oracle Cloud Classic
 
 	// Their neighbors are ordinary addresses and stay reachable: these are
 	// /32 entries, not ranges.
 	assert.NoError(t, checkDialAddress("tcp4", "100.100.100.201:80", nil))
 	assert.NoError(t, checkDialAddress("tcp4", "168.63.129.17:80", nil))
+	assert.NoError(t, checkDialAddress("tcp4", "192.0.0.193:80", nil))
 
 	// The NAT64 well-known prefix embeds an IPv4 address in its low 32 bits,
 	// which on a NAT64 network is what the dial actually reaches.

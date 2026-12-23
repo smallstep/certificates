@@ -95,13 +95,23 @@ func checkRedirect(req *http.Request, via []*http.Request) error {
 // builds its errors with NewError rather than NewDetailedError, so no fetched
 // byte reaches the ACME client. These ranges are the endpoints where an
 // unauthenticated request on its own is already enough to matter.
+//
+// IPv4 link-local is not denied as a whole: container runtimes hand out
+// addresses from it that legitimately reach an ACME client. Only the blocks
+// the metadata services sit in are denied, plus the ones outside them.
 var deniedRanges = []netip.Prefix{
-	netip.MustParsePrefix("169.254.0.0/16"),     // IPv4 link-local, holds 169.254.169.254: AWS, GCP, Azure and Oracle IMDS over IPv4
-	netip.MustParsePrefix("fe80::/10"),          // IPv6 link-local
+	netip.MustParsePrefix("169.254.169.0/24"),   // 169.254.169.254: AWS, GCP, Azure, Oracle, OpenStack and most other IMDS over IPv4
+	netip.MustParsePrefix("169.254.170.0/24"),   // AWS ECS task metadata and credentials (169.254.170.2), EKS Pod Identity (169.254.170.23)
+	netip.MustParsePrefix("169.254.0.23/32"),    // Tencent Cloud IMDS, metadata.tencentyun.com
+	netip.MustParsePrefix("169.254.42.42/32"),   // Scaleway IMDS over IPv4
+	netip.MustParsePrefix("fe80::/10"),          // IPv6 link-local, holds OpenStack's fe80::a9fe:a9fe
 	netip.MustParsePrefix("fd00:ec2::/64"),      // AWS IMDS over IPv6
 	netip.MustParsePrefix("fd00:c1::/64"),       // Oracle Cloud IMDS over IPv6, fd00:c1::a9fe:a9fe
+	netip.MustParsePrefix("fd20:ce::254/128"),   // GCP IMDS over IPv6
+	netip.MustParsePrefix("fd00:42::42/128"),    // Scaleway IMDS over IPv6
 	netip.MustParsePrefix("100.100.100.200/32"), // Alibaba Cloud ECS IMDS
 	netip.MustParsePrefix("168.63.129.16/32"),   // Azure WireServer
+	netip.MustParsePrefix("192.0.0.192/32"),     // Oracle Cloud Classic IMDS
 }
 
 // nat64Layouts gives, per RFC 6052 §2.2 prefix length, the byte offsets of the
