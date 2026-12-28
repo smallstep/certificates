@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/go-chi/chi/v5"
+	"go.step.sm/crypto/jose"
 
 	"github.com/smallstep/certificates/acme"
 	"github.com/smallstep/certificates/api/render"
@@ -251,4 +252,144 @@ func GetOrdersByAccountID(w http.ResponseWriter, r *http.Request) {
 
 	render.JSON(w, r, orders)
 	logOrdersByAccount(w, orders)
+}
+
+// keyChangeRequest is the payload of the inner JWS of a key-change request.
+type keyChangeRequest struct {
+	Account string           `json:"account"`
+	OldKey  *jose.JSONWebKey `json:"oldKey"`
+}
+
+// KeyChange is the handler resource for rolling over the key of an account
+// (RFC 8555, Section 7.3.5). The request is signed by the current key of the
+// account, and its payload is a JWS signed by the new key.
+func KeyChange(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	db := acme.MustDatabaseFromContext(ctx)
+	linker := acme.MustLinkerFromContext(ctx)
+
+	kdb, ok := db.(acme.KeyChangerDB)
+	if !ok {
+		NotImplemented(w, r)
+		return
+	}
+
+	acc, err := accountFromContext(ctx)
+	if err != nil {
+		render.Error(w, r, err)
+		return
+	}
+	jws, err := jwsFromContext(ctx)
+	if err != nil {
+		render.Error(w, r, err)
+		return
+	}
+	payload, err := payloadFromContext(ctx)
+	if err != nil {
+		render.Error(w, r, err)
+		return
+	}
+
+	outer := jws.Signatures[0].Protected
+	newKey, kcr, err := parseKeyChange(outer, payload.value)
+	if err != nil {
+		render.Error(w, r, err)
+		return
+	}
+	if kcr.Account != outer.KeyID {
+		render.Error(w, r, acme.NewError(acme.ErrorMalformedType,
+			"key-change account %q does not match the kid of the request", kcr.Account))
+		return
+	}
+	if kcr.OldKey == nil {
+		render.Error(w, r, acme.NewError(acme.ErrorMalformedType, "key-change oldKey is missing"))
+		return
+	}
+	oldKID, err := acme.KeyToID(kcr.OldKey)
+	if err != nil {
+		render.Error(w, r, acme.WrapError(acme.ErrorMalformedType, err, "invalid key-change oldKey"))
+		return
+	}
+	accKID, err := acme.KeyToID(acc.Key)
+	if err != nil {
+		render.Error(w, r, acme.WrapErrorISE(err, "error getting KeyID from account key"))
+		return
+	}
+	if oldKID != accKID {
+		render.Error(w, r, acme.NewError(acme.ErrorMalformedType,
+			"key-change oldKey does not match the key of the account"))
+		return
+	}
+
+	if err := kdb.ChangeAccountKey(ctx, acc, newKey); err != nil {
+		if errors.Is(err, acme.ErrAccountKeyInUse) {
+			// RFC 8555 requires the Location of the account that has the key.
+			if other, err := db.GetAccountByKeyID(ctx, newKey.KeyID); err == nil {
+				w.Header().Set("Location", linker.GetLink(ctx, acme.AccountLinkType, other.ID))
+			}
+			e := acme.NewError(acme.ErrorMalformedType, "new key is already in use by an account")
+			e.Status = http.StatusConflict
+			render.Error(w, r, e)
+			return
+		}
+		render.Error(w, r, acme.WrapErrorISE(err, "error changing account key"))
+		return
+	}
+
+	linker.LinkAccount(ctx, acc)
+
+	w.Header().Set("Location", linker.GetLink(ctx, acme.AccountLinkType, acc.ID))
+	render.JSON(w, r, acc)
+}
+
+// parseKeyChange parses and verifies the inner JWS of a key-change request,
+// returning the new key and the payload. The inner JWS must be signed by the
+// new key, carried in its "jwk" header, and have the "url" of the outer one.
+func parseKeyChange(outer jose.Header, body []byte) (*jose.JSONWebKey, *keyChangeRequest, error) {
+	jws, err := jose.ParseJWS(string(body))
+	if err != nil {
+		return nil, nil, acme.WrapError(acme.ErrorMalformedType, err, "error parsing key-change jws")
+	}
+	if len(jws.Signatures) != 1 {
+		return nil, nil, acme.NewError(acme.ErrorMalformedType, "key-change jws must have exactly one signature")
+	}
+	sig := jws.Signatures[0]
+	if hasUnprotectedHeader(sig) {
+		return nil, nil, acme.NewError(acme.ErrorMalformedType, "key-change jws unprotected header must not be used")
+	}
+	hdr := sig.Protected
+	if err := validateAlgorithm(hdr); err != nil {
+		return nil, nil, err
+	}
+	switch {
+	case hdr.JSONWebKey == nil:
+		return nil, nil, acme.NewError(acme.ErrorMalformedType, "key-change jws must have a jwk")
+	case hdr.KeyID != "":
+		return nil, nil, acme.NewError(acme.ErrorMalformedType, "key-change jws must not have a kid")
+	case hdr.Nonce != "":
+		return nil, nil, acme.NewError(acme.ErrorMalformedType, "key-change jws must not have a nonce")
+	case !hdr.JSONWebKey.Valid() || !hdr.JSONWebKey.IsPublic():
+		return nil, nil, acme.NewError(acme.ErrorMalformedType, "key-change jws has an invalid jwk")
+	case hdr.JSONWebKey.Algorithm != "" && hdr.JSONWebKey.Algorithm != hdr.Algorithm:
+		return nil, nil, acme.NewError(acme.ErrorMalformedType, "key-change jwk and signature algorithm do not match")
+	}
+	if url, ok := hdr.ExtraHeaders["url"].(string); !ok || url != outer.ExtraHeaders["url"] {
+		return nil, nil, acme.NewError(acme.ErrorMalformedType, "key-change jws url does not match the url of the request")
+	}
+
+	newKey := hdr.JSONWebKey
+	b, err := jws.Verify(newKey)
+	if err != nil {
+		return nil, nil, acme.WrapError(acme.ErrorMalformedType, err, "error verifying key-change jws")
+	}
+	var kcr keyChangeRequest
+	if err := json.Unmarshal(b, &kcr); err != nil {
+		return nil, nil, acme.WrapError(acme.ErrorMalformedType, err, "error unmarshaling key-change payload")
+	}
+
+	// Like for new accounts, the KeyID of a stored account key is its thumbprint.
+	if newKey.KeyID, err = acme.KeyToID(newKey); err != nil {
+		return nil, nil, acme.WrapErrorISE(err, "error getting KeyID from JWK")
+	}
+	return newKey, &kcr, nil
 }
