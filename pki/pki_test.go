@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -366,4 +367,31 @@ func TestPKISignatureAlgorithm(t *testing.T) {
 			assert.True(t, strings.HasPrefix(string(p.Files[p.Ssh.UserPublicKey]), tt.wantSSHPrefix))
 		})
 	}
+}
+
+func TestPKICertificatesAreBackdated(t *testing.T) {
+	t.Setenv("STEPPATH", t.TempDir())
+
+	p, err := New(apiv1.Options{
+		Type:      "softcas",
+		IsCreator: true,
+	})
+	require.NoError(t, err)
+
+	pass := []byte("password")
+	before := time.Now()
+	root, err := p.GenerateRootCertificate("Test", "Test", "test", pass)
+	require.NoError(t, err)
+	require.NoError(t, p.GenerateIntermediateCertificate("Test", "Test", "test", root, pass))
+
+	block, _ := pem.Decode(p.Files[p.Intermediate])
+	require.NotNil(t, block)
+	intermediate, err := x509.ParseCertificate(block.Bytes)
+	require.NoError(t, err)
+
+	// Certificates issued by the CA are backdated by the default backdate,
+	// so the CA certificates must start no later than that.
+	limit := before.Add(-authconfig.DefaultBackdate).Add(time.Second)
+	assert.False(t, root.Certificate.NotBefore.After(limit), "root notBefore %s", root.Certificate.NotBefore)
+	assert.False(t, intermediate.NotBefore.After(limit), "intermediate notBefore %s", intermediate.NotBefore)
 }
