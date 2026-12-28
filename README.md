@@ -44,7 +44,7 @@ As you design your PKI, if you need any of the following, [consider our commerci
 - FIPS-compliant software
 - HSM-bound private keys
 
-See our [full feature comparison](https://smallstep.com/step-ca-vs-smallstep-certificate-manager/) for more.
+See our [open-source overview](https://smallstep.com/open-source/) for current details on `step-ca`, its limitations, and Step CA Pro.
 
 You can [start a free trial](https://smallstep.com/signup) or [set up a call with us](https://go.smallstep.com/request-demo) to learn more.
 
