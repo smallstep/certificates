@@ -1040,9 +1040,13 @@ func (a *Authority) startCRLGenerator() error {
 			select {
 			case <-a.crlTicker.C:
 				log.Println("Regenerating CRL")
+				next := a.config.CRL.TickerDuration()
 				if err := a.GenerateCertificateRevocationList(); err != nil {
 					log.Printf("error regenerating the CRL: %v", err)
+					// Try again soon, the current CRL may expire before the next tick.
+					next = a.config.CRL.RetryDuration()
 				}
+				a.crlTicker.Reset(next)
 			case <-a.crlStopper:
 				return
 			}

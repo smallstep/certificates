@@ -140,6 +140,18 @@ func (c *CRLConfig) TickerDuration() time.Duration {
 	return (c.CacheDuration.Duration / 3) * 2
 }
 
+// RetryDuration returns the time to wait after a failed renewal. It is a tenth
+// of the time left until the current CRL expires, but not less than a minute,
+// and never more than TickerDuration.
+func (c *CRLConfig) RetryDuration() time.Duration {
+	if !c.IsEnabled() {
+		return 0
+	}
+
+	renewPeriod := c.TickerDuration()
+	return min(max((c.CacheDuration.Duration-renewPeriod)/10, time.Minute), renewPeriod)
+}
+
 // ASN1DN contains ASN1.DN attributes that are used in Subject and Issuer
 // x509 Certificate blocks.
 type ASN1DN struct {
