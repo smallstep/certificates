@@ -281,8 +281,11 @@ type Error struct {
 	Type        string       `json:"type"`
 	Detail      string       `json:"detail"`
 	Subproblems []Subproblem `json:"subproblems,omitempty"`
-	Err         error        `json:"-"`
-	Status      int          `json:"-"`
+	// Algorithms lists the JWS signature algorithms the server supports. It
+	// is set on badSignatureAlgorithm errors (RFC 8555, Section 6.2).
+	Algorithms []string `json:"algorithms,omitempty"`
+	Err        error    `json:"-"`
+	Status     int      `json:"-"`
 }
 
 // Subproblem represents an ACME subproblem. It's fairly

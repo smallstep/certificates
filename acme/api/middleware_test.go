@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.step.sm/crypto/jose"
 	"go.step.sm/crypto/keyutil"
+	"go.step.sm/crypto/mldsa"
 )
 
 var testBody = []byte("foo")
@@ -1243,7 +1244,7 @@ func TestHandler_validateJWS(t *testing.T) {
 				db:         &acme.MockDB{},
 				ctx:        context.WithValue(context.Background(), jwsContextKey, jws),
 				statusCode: 400,
-				err:        acme.NewError(acme.ErrorBadSignatureAlgorithmType, "unsuitable algorithm: none"),
+				err:        withAlgorithms(acme.NewError(acme.ErrorBadSignatureAlgorithmType, "unsuitable algorithm: none")),
 			}
 		},
 		"fail/unsuitable-algorithm-mac": func(t *testing.T) test {
@@ -1256,7 +1257,7 @@ func TestHandler_validateJWS(t *testing.T) {
 				db:         &acme.MockDB{},
 				ctx:        context.WithValue(context.Background(), jwsContextKey, jws),
 				statusCode: 400,
-				err:        acme.NewError(acme.ErrorBadSignatureAlgorithmType, "unsuitable algorithm: %s", jose.HS256),
+				err:        withAlgorithms(acme.NewError(acme.ErrorBadSignatureAlgorithmType, "unsuitable algorithm: %s", jose.HS256)),
 			}
 		},
 		"fail/rsa-key-&-alg-mismatch": func(t *testing.T) test {
@@ -1539,12 +1540,26 @@ func TestHandler_validateJWS(t *testing.T) {
 				assert.Equals(t, ae.Type, tc.err.Type)
 				assert.Equals(t, ae.Detail, tc.err.Detail)
 				assert.Equals(t, ae.Subproblems, tc.err.Subproblems)
+				assert.Equals(t, ae.Algorithms, tc.err.Algorithms)
 				assert.Equals(t, res.Header["Content-Type"], []string{"application/problem+json"})
 			} else {
 				assert.Equals(t, bytes.TrimSpace(body), testBody)
 			}
 		})
 	}
+}
+
+// withAlgorithms sets the algorithms a badSignatureAlgorithm error is expected
+// to advertise (RFC 8555, Section 6.2).
+func withAlgorithms(e *acme.Error) *acme.Error {
+	e.Algorithms = []string{
+		jose.RS256, jose.RS384, jose.RS512, jose.PS256, jose.PS384, jose.PS512,
+		jose.ES256, jose.ES384, jose.ES512, jose.EdDSA,
+	}
+	if mldsa.Supported {
+		e.Algorithms = append(e.Algorithms, jose.MLDSA44, jose.MLDSA65, jose.MLDSA87)
+	}
+	return e
 }
 
 func Test_canExtractJWKFrom(t *testing.T) {
