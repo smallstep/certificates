@@ -100,6 +100,27 @@ func verifyContentType(next nextHTTP) nextHTTP {
 // CSR, which stay well below this limit.
 const maxRequestBodySize = 2 << 20 // 2 MiB
 
+// supportedAlgorithms returns the JWS signature algorithms accepted by
+// validateJWS.
+func supportedAlgorithms() []string {
+	algs := []string{
+		jose.RS256, jose.RS384, jose.RS512, jose.PS256, jose.PS384, jose.PS512,
+		jose.ES256, jose.ES384, jose.ES512, jose.EdDSA,
+	}
+	if mldsa.Supported {
+		algs = append(algs, jose.MLDSA44, jose.MLDSA65, jose.MLDSA87)
+	}
+	return algs
+}
+
+// badSignatureAlgorithm returns a badSignatureAlgorithm error listing the
+// supported algorithms, so that clients can pick one (RFC 8555, Section 6.2).
+func badSignatureAlgorithm(alg string) *acme.Error {
+	err := acme.NewError(acme.ErrorBadSignatureAlgorithmType, "unsuitable algorithm: %s", alg)
+	err.Algorithms = supportedAlgorithms()
+	return err
+}
+
 // parseJWS is a middleware that parses a request body into a JSONWebSignature struct.
 func parseJWS(next nextHTTP) nextHTTP {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -192,7 +213,7 @@ func validateJWS(next nextHTTP) nextHTTP {
 			// ML-DSA account keys (RFC 9964). The "alg" names the parameter
 			// set, so a key of another set (or type) cannot be used with it.
 			if !mldsa.Supported {
-				render.Error(w, r, acme.NewError(acme.ErrorBadSignatureAlgorithmType, "unsuitable algorithm: %s", hdr.Algorithm))
+				render.Error(w, r, badSignatureAlgorithm(hdr.Algorithm))
 				return
 			}
 			if hdr.JSONWebKey != nil {
@@ -204,7 +225,7 @@ func validateJWS(next nextHTTP) nextHTTP {
 				}
 			}
 		default:
-			render.Error(w, r, acme.NewError(acme.ErrorBadSignatureAlgorithmType, "unsuitable algorithm: %s", hdr.Algorithm))
+			render.Error(w, r, badSignatureAlgorithm(hdr.Algorithm))
 			return
 		}
 
