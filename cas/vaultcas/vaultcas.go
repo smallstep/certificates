@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net/http"
 	"strings"
 	"time"
 
@@ -79,19 +80,9 @@ func New(ctx context.Context, opts apiv1.Options) (*VaultCAS, error) {
 		return nil, fmt.Errorf("unable to initialize vault client: %w", err)
 	}
 
-	var method vault.AuthMethod
-	switch vc.AuthType {
-	case "kubernetes":
-		method, err = kubernetes.NewKubernetesAuthMethod(vc.AuthMountPath, vc.AuthOptions)
-	case "approle":
-		method, err = approle.NewApproleAuthMethod(vc.AuthMountPath, vc.AuthOptions)
-	case "aws":
-		method, err = aws.NewAwsAuthMethod(vc.AuthMountPath, vc.AuthOptions)
-	default:
-		return nil, fmt.Errorf("unknown auth type: %s, only 'kubernetes' and 'approle' currently supported", vc.AuthType)
-	}
+	method, err := newAuthMethod(vc)
 	if err != nil {
-		return nil, fmt.Errorf("unable to configure %s auth method: %w", vc.AuthType, err)
+		return nil, err
 	}
 
 	if vc.Namespace != "" {
@@ -113,9 +104,51 @@ func New(ctx context.Context, opts apiv1.Options) (*VaultCAS, error) {
 	}, nil
 }
 
+// newAuthMethod returns the Vault auth method configured in vc.
+func newAuthMethod(vc *VaultOptions) (vault.AuthMethod, error) {
+	var method vault.AuthMethod
+	var err error
+	switch vc.AuthType {
+	case "kubernetes":
+		method, err = kubernetes.NewKubernetesAuthMethod(vc.AuthMountPath, vc.AuthOptions)
+	case "approle":
+		method, err = approle.NewApproleAuthMethod(vc.AuthMountPath, vc.AuthOptions)
+	case "aws":
+		method, err = aws.NewAwsAuthMethod(vc.AuthMountPath, vc.AuthOptions)
+	default:
+		return nil, fmt.Errorf("unknown auth type: %s, only 'kubernetes' and 'approle' currently supported", vc.AuthType)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("unable to configure %s auth method: %w", vc.AuthType, err)
+	}
+	return method, nil
+}
+
 // Type returns the type of this CertificateAuthorityService.
 func (v *VaultCAS) Type() apiv1.Type {
 	return apiv1.VaultCAS
+}
+
+// withLogin calls fn. If Vault answers 403 because the token received at
+// startup has expired or has been revoked, it logs in again and calls fn one
+// more time. The auth method is created again, so that credentials it reads
+// when it is created (like the Kubernetes service account token) are fresh.
+func (v *VaultCAS) withLogin(fn func() error) error {
+	err := fn()
+	var respErr *vault.ResponseError
+	// Without an authType there is nothing to log in with (only possible for
+	// a VaultCAS that was not made by New).
+	if v.config.AuthType == "" || !errors.As(err, &respErr) || respErr.StatusCode != http.StatusForbidden {
+		return err
+	}
+	method, loginErr := newAuthMethod(&v.config)
+	if loginErr == nil {
+		_, loginErr = v.client.Auth().Login(context.Background(), method)
+	}
+	if loginErr != nil {
+		return fmt.Errorf("%w (logging in again failed: %w)", err, loginErr)
+	}
+	return fn()
 }
 
 // CreateCertificate signs a new certificate using Hashicorp Vault.
@@ -141,7 +174,11 @@ func (v *VaultCAS) CreateCertificate(req *apiv1.CreateCertificateRequest) (*apiv
 // GetCertificateAuthority returns the root certificate of the certificate
 // authority using the configured fingerprint.
 func (v *VaultCAS) GetCertificateAuthority(*apiv1.GetCertificateAuthorityRequest) (*apiv1.GetCertificateAuthorityResponse, error) {
-	secret, err := v.client.Logical().Read(v.config.PKIMountPath + "/cert/ca_chain")
+	var secret *vault.Secret
+	err := v.withLogin(func() (err error) {
+		secret, err = v.client.Logical().Read(v.config.PKIMountPath + "/cert/ca_chain")
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("error reading ca chain: %w", err)
 	}
@@ -198,7 +235,10 @@ func (v *VaultCAS) RevokeCertificate(req *apiv1.RevokeCertificateRequest) (*apiv
 	vaultReq := map[string]any{
 		"serial_number": formatSerialNumber(sn),
 	}
-	_, err := v.client.Logical().Write(v.config.PKIMountPath+"/revoke/", vaultReq)
+	err := v.withLogin(func() error {
+		_, err := v.client.Logical().Write(v.config.PKIMountPath+"/revoke/", vaultReq)
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("error revoking certificate: %w", err)
 	}
@@ -232,7 +272,11 @@ func (v *VaultCAS) createCertificate(cr *x509.CertificateRequest, lifetime time.
 		"ttl":    lifetime.String(),
 	}
 
-	secret, err := v.client.Logical().Write(v.config.PKIMountPath+"/sign/"+vaultPKIRole, vaultReq)
+	var secret *vault.Secret
+	err := v.withLogin(func() (err error) {
+		secret, err = v.client.Logical().Write(v.config.PKIMountPath+"/sign/"+vaultPKIRole, vaultReq)
+		return err
+	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("error signing certificate: %w", err)
 	}
