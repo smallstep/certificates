@@ -616,23 +616,13 @@ func (ca *CA) Reload() error {
 		return fmt.Errorf("error reloading ca: %w", err)
 	}
 
-	if ca.insecureSrv != nil {
-		if err = ca.insecureSrv.Reload(newCA.insecureSrv); err != nil {
-			logContinue("Reload failed because insecure server could not be replaced.")
-			return fmt.Errorf("error reloading insecure server: %w", err)
+	if err = ca.reloadServers(newCA); err != nil {
+		if newCA.renewer != nil {
+			newCA.renewer.Stop()
 		}
-	}
-
-	if ca.metricsSrv != nil {
-		if err = ca.metricsSrv.Reload(newCA.metricsSrv); err != nil {
-			logContinue("Reload failed because metrics server could not be replaced.")
-			return fmt.Errorf("error reloading metrics server: %w", err)
-		}
-	}
-
-	if err = ca.srv.Reload(newCA.srv); err != nil {
+		newCA.auth.CloseForReload()
 		logContinue("Reload failed because server could not be replaced.")
-		return fmt.Errorf("error reloading server: %w", err)
+		return err
 	}
 
 	// 1. Stop previous renewer
@@ -652,6 +642,105 @@ func (ca *CA) Reload() error {
 	_, _ = daemon.SdNotify(true, daemon.SdNotifyReady)
 
 	return nil
+}
+
+// cloneServerForRollback creates a fresh server.Server with the same HTTP
+// configuration as s so it can be restarted if a subsequent reload step fails
+// (a shut-down http.Server cannot be reused by Serve/ServeTLS).
+func cloneServerForRollback(s *server.Server) *server.Server {
+	clone := server.New(s.Addr, s.Handler, s.TLSConfig)
+	clone.BaseContext = s.BaseContext
+	clone.ErrorLog = s.ErrorLog
+	clone.ReadTimeout = s.ReadTimeout
+	clone.WriteTimeout = s.WriteTimeout
+	clone.ReadHeaderTimeout = s.ReadHeaderTimeout
+	clone.IdleTimeout = s.IdleTimeout
+	return clone
+}
+
+// reloadServers reloads the primary CA server and reconciles optional servers
+// (insecureSrv and metricsSrv) for addition, removal, and in-place reload,
+// rolling back already-reloaded servers if a subsequent step fails.
+func (ca *CA) reloadServers(newCA *CA) error {
+	oldMainSrv := cloneServerForRollback(ca.srv)
+	if err := ca.srv.Reload(newCA.srv); err != nil {
+		return fmt.Errorf("error reloading server: %w", err)
+	}
+
+	rollbackMain := func() {
+		if rbErr := ca.srv.Reload(oldMainSrv); rbErr != nil {
+			log.Printf("error rolling back server: %v\n", rbErr)
+		}
+	}
+
+	rollbackInsecure, shutdownInsecure, err := reloadOptionalServer(&ca.insecureSrv, newCA.insecureSrv)
+	if err != nil {
+		rollbackMain()
+		return fmt.Errorf("error reloading insecure server: %w", err)
+	}
+
+	_, shutdownMetrics, err := reloadOptionalServer(&ca.metricsSrv, newCA.metricsSrv)
+	if err != nil {
+		rollbackInsecure()
+		rollbackMain()
+		return fmt.Errorf("error reloading metrics server: %w", err)
+	}
+
+	// All replacements succeeded; now shut down any removed optional servers.
+	if shutdownInsecure != nil {
+		shutdownInsecure()
+	}
+	if shutdownMetrics != nil {
+		shutdownMetrics()
+	}
+
+	return nil
+}
+
+// reloadOptionalServer handles nil->non-nil (start), non-nil->nil (deferred
+// shutdown), and non-nil->non-nil (reload with rollback) transitions for an
+// optional CA listener.
+func reloadOptionalServer(cur **server.Server, next *server.Server) (rollback func(), deferredShutdown func(), err error) {
+	noop := func() {}
+	switch {
+	case *cur == nil && next == nil:
+		return noop, nil, nil
+
+	case *cur == nil && next != nil:
+		ln, err := net.Listen("tcp", next.Addr)
+		if err != nil {
+			return noop, nil, err
+		}
+		go func() {
+			if serveErr := next.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+				log.Printf("error serving reloaded optional server on %s: %v\n", next.Addr, serveErr)
+			}
+		}()
+		*cur = next
+		return func() {
+			_ = next.Shutdown()
+			*cur = nil
+		}, nil, nil
+
+	case *cur != nil && next == nil:
+		oldSrv := *cur
+		return noop, func() {
+			_ = oldSrv.Shutdown()
+			*cur = nil
+		}, nil
+
+	default: // *cur != nil && next != nil
+		oldHTTP := cloneServerForRollback(*cur)
+		if err := (*cur).Reload(next); err != nil {
+			return noop, nil, err
+		}
+		srvRef := *cur
+		return func() {
+			if rbErr := srvRef.Reload(oldHTTP); rbErr != nil {
+				log.Printf("error rolling back optional server: %v\n", rbErr)
+			}
+		}, nil, nil
+	}
 }
 
 // get TLSConfig returns separate TLSConfigs for server and client with the

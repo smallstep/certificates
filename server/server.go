@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/pkg/errors"
@@ -20,9 +21,10 @@ const ServerShutdownTimeout = 60 * time.Second
 // server.
 type Server struct {
 	*http.Server
-	listener   *net.TCPListener
-	reloadCh   chan net.Listener
-	shutdownCh chan struct{}
+	listener     *net.TCPListener
+	reloadCh     chan net.Listener
+	shutdownCh   chan struct{}
+	shutdownOnce sync.Once
 }
 
 // New creates a new HTTP/HTTPS server configured with the passed
@@ -97,8 +99,8 @@ func (srv *Server) Serve(ln net.Listener) error {
 // connections.
 func (srv *Server) Shutdown() error {
 	ctx, cancel := context.WithTimeout(context.Background(), ServerShutdownTimeout)
-	defer cancel()              // release resources if Shutdown ends before the timeout
-	defer close(srv.shutdownCh) // close shutdown channel
+	defer cancel()                                               // release resources if Shutdown ends before the timeout
+	defer srv.shutdownOnce.Do(func() { close(srv.shutdownCh) }) // close shutdown channel once
 	return srv.Server.Shutdown(ctx)
 }
 
@@ -111,6 +113,10 @@ func (srv *Server) reloadShutdown() error {
 // Reload reloads the current server with the configuration of the passed
 // server.
 func (srv *Server) Reload(ns *Server) error {
+	if ns == nil {
+		return errors.New("cannot reload server with nil configuration")
+	}
+
 	var err error
 	var ln net.Listener
 
