@@ -180,52 +180,13 @@ func validateJWS(next nextHTTP) nextHTTP {
 		}
 
 		sig := jws.Signatures[0]
-		uh := sig.Unprotected
-		if uh.KeyID != "" ||
-			uh.JSONWebKey != nil ||
-			uh.Algorithm != "" ||
-			uh.Nonce != "" ||
-			len(uh.ExtraHeaders) > 0 {
+		if hasUnprotectedHeader(sig) {
 			render.Error(w, r, acme.NewError(acme.ErrorMalformedType, "unprotected header must not be used"))
 			return
 		}
 		hdr := sig.Protected
-		switch hdr.Algorithm {
-		case jose.RS256, jose.RS384, jose.RS512, jose.PS256, jose.PS384, jose.PS512:
-			if hdr.JSONWebKey != nil {
-				switch k := hdr.JSONWebKey.Key.(type) {
-				case *rsa.PublicKey:
-					if k.Size() < keyutil.MinRSAKeyBytes {
-						render.Error(w, r, acme.NewError(acme.ErrorMalformedType,
-							"rsa keys must be at least %d bits (%d bytes) in size",
-							8*keyutil.MinRSAKeyBytes, keyutil.MinRSAKeyBytes))
-						return
-					}
-				default:
-					render.Error(w, r, acme.NewError(acme.ErrorMalformedType,
-						"jws key type and algorithm do not match"))
-					return
-				}
-			}
-		case jose.ES256, jose.ES384, jose.ES512, jose.EdDSA:
-			// we good
-		case jose.MLDSA44, jose.MLDSA65, jose.MLDSA87:
-			// ML-DSA account keys (RFC 9964). The "alg" names the parameter
-			// set, so a key of another set (or type) cannot be used with it.
-			if !mldsa.Supported {
-				render.Error(w, r, badSignatureAlgorithm(hdr.Algorithm))
-				return
-			}
-			if hdr.JSONWebKey != nil {
-				k, ok := hdr.JSONWebKey.Key.(*mldsa.PublicKey)
-				if !ok || k.Parameters().String() != hdr.Algorithm {
-					render.Error(w, r, acme.NewError(acme.ErrorMalformedType,
-						"jws key type and algorithm do not match"))
-					return
-				}
-			}
-		default:
-			render.Error(w, r, badSignatureAlgorithm(hdr.Algorithm))
+		if err := validateAlgorithm(hdr); err != nil {
+			render.Error(w, r, err)
 			return
 		}
 
@@ -258,6 +219,56 @@ func validateJWS(next nextHTTP) nextHTTP {
 		}
 		next(w, r)
 	}
+}
+
+// hasUnprotectedHeader reports whether the signature has an unprotected
+// header, which ACME does not allow.
+func hasUnprotectedHeader(sig jose.Signature) bool {
+	uh := sig.Unprotected
+	return uh.KeyID != "" ||
+		uh.JSONWebKey != nil ||
+		uh.Algorithm != "" ||
+		uh.Nonce != "" ||
+		len(uh.ExtraHeaders) > 0
+}
+
+// validateAlgorithm checks that the JWS "alg" is supported and, if the
+// header carries a "jwk", that the key is suitable for it.
+func validateAlgorithm(hdr jose.Header) error {
+	switch hdr.Algorithm {
+	case jose.RS256, jose.RS384, jose.RS512, jose.PS256, jose.PS384, jose.PS512:
+		if hdr.JSONWebKey != nil {
+			switch k := hdr.JSONWebKey.Key.(type) {
+			case *rsa.PublicKey:
+				if k.Size() < keyutil.MinRSAKeyBytes {
+					return acme.NewError(acme.ErrorMalformedType,
+						"rsa keys must be at least %d bits (%d bytes) in size",
+						8*keyutil.MinRSAKeyBytes, keyutil.MinRSAKeyBytes)
+				}
+			default:
+				return acme.NewError(acme.ErrorMalformedType,
+					"jws key type and algorithm do not match")
+			}
+		}
+	case jose.ES256, jose.ES384, jose.ES512, jose.EdDSA:
+		// we good
+	case jose.MLDSA44, jose.MLDSA65, jose.MLDSA87:
+		// ML-DSA account keys (RFC 9964). The "alg" names the parameter
+		// set, so a key of another set (or type) cannot be used with it.
+		if !mldsa.Supported {
+			return badSignatureAlgorithm(hdr.Algorithm)
+		}
+		if hdr.JSONWebKey != nil {
+			k, ok := hdr.JSONWebKey.Key.(*mldsa.PublicKey)
+			if !ok || k.Parameters().String() != hdr.Algorithm {
+				return acme.NewError(acme.ErrorMalformedType,
+					"jws key type and algorithm do not match")
+			}
+		}
+	default:
+		return badSignatureAlgorithm(hdr.Algorithm)
+	}
+	return nil
 }
 
 // extractJWK is a middleware that extracts the JWK from the JWS and saves it

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 
 	"github.com/pkg/errors"
+	"go.step.sm/crypto/jose"
 )
 
 // ErrNotFound is an error that should be used by the acme.DB interface to
@@ -71,6 +72,24 @@ type DB interface {
 // A type that wraps a DB must forward this method to keep the custom behavior.
 type FingerprintDB interface {
 	GetOrderFingerprint(ctx context.Context, o *Order) (string, error)
+}
+
+// ErrAccountKeyInUse is returned by [KeyChangerDB.ChangeAccountKey] when the
+// new key is already the key of an account.
+var ErrAccountKeyInUse = errors.New("account key already in use")
+
+// KeyChangerDB is an optional interface that a DB can implement to support
+// account key rollover (RFC 8555, Section 7.3.5). If it is not implemented,
+// the key-change endpoint responds that it is not implemented.
+//
+// ChangeAccountKey replaces the key of the account, which must still be
+// acc.Key, with newKey and sets acc.Key on success. Once it returns, the
+// account must no longer be found by the old key. If newKey is the key of an
+// account, including acc, it must return [ErrAccountKeyInUse].
+//
+// A type that wraps a DB must forward this method to keep the behavior.
+type KeyChangerDB interface {
+	ChangeAccountKey(ctx context.Context, acc *Account, newKey *jose.JSONWebKey) error
 }
 
 // WireDB is the interface used for operations on ACME Orders for Wire identifiers. This

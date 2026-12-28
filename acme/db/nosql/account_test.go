@@ -282,7 +282,10 @@ func TestDB_GetAccount(t *testing.T) {
 
 func TestDB_GetAccountByKeyID(t *testing.T) {
 	accID := "accID"
-	kid := "kid"
+	jwk, err := jose.GenerateJWK("EC", "P-256", "ES256", "sig", "", 0)
+	assert.FatalError(t, err)
+	kid, err := acme.KeyToID(jwk)
+	assert.FatalError(t, err)
 	type test struct {
 		db      nosql.DB
 		err     error
@@ -300,7 +303,7 @@ func TestDB_GetAccountByKeyID(t *testing.T) {
 						return nil, errors.New("force")
 					},
 				},
-				err: errors.New("error loading key-account index for key kid: force"),
+				err: errors.New("error loading key-account index for key " + kid + ": force"),
 			}
 		},
 		"fail/db.GetAccount-error": func(t *testing.T) test {
@@ -325,8 +328,6 @@ func TestDB_GetAccountByKeyID(t *testing.T) {
 		},
 		"ok": func(t *testing.T) test {
 			now := clock.Now()
-			jwk, err := jose.GenerateJWK("EC", "P-256", "ES256", "sig", "", 0)
-			assert.FatalError(t, err)
 			dbacc := &dbAccount{
 				ID:            accID,
 				Status:        acme.StatusDeactivated,
