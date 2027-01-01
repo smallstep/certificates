@@ -81,13 +81,39 @@ func Test_CRL(t *testing.T) {
 
 			// check expires header value
 			assert.NotEmpty(t, res.Header.Get("expires"))
-			t1, err := time.Parse(time.RFC1123, res.Header.Get("expires"))
+			t1, err := http.ParseTime(res.Header.Get("expires"))
 			if assert.NoError(t, err) {
 				assert.False(t, t1.IsZero())
 			}
 
 			// check body contents
 			assert.Equal(t, tt.expectedBody, bytes.TrimSpace(body))
+		})
+	}
+}
+
+func Test_CRL_expires(t *testing.T) {
+	expiresAt := time.Date(2027, time.January, 2, 3, 4, 5, 0, time.UTC)
+	tests := []struct {
+		name      string
+		expiresAt time.Time
+	}{
+		{"utc", expiresAt},
+		{"offset", expiresAt.In(time.FixedZone("", 5*60*60+45*60))},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockMustAuthority(t, &mockAuthority{ret1: &authority.CertificateRevocationListInfo{
+				Data:      []byte{1, 2, 3, 4},
+				ExpiresAt: tt.expiresAt,
+			}})
+
+			w := httptest.NewRecorder()
+			CRL(w, httptest.NewRequest(http.MethodGet, "http://example.com/crl", http.NoBody))
+
+			assert.Equal(t, http.StatusOK, w.Code)
+			assert.Equal(t, "Sat, 02 Jan 2027 03:04:05 GMT", w.Header().Get("Expires"))
 		})
 	}
 }
