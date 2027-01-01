@@ -65,9 +65,9 @@ func (wc *WebhookController) Enrich(ctx context.Context, req *webhook.RequestBod
 		}
 
 		whCtx, cancel := context.WithTimeout(ctx, time.Second*10)
-		defer cancel() //nolint:gocritic // every request canceled with its own timeout
 
 		resp, err := wh.DoWithContext(whCtx, wc.client, wc.wrapTransport, req, wc.TemplateData)
+		cancel()
 		if err != nil {
 			return err
 		}
@@ -104,9 +104,9 @@ func (wc *WebhookController) Authorize(ctx context.Context, req *webhook.Request
 		}
 
 		whCtx, cancel := context.WithTimeout(ctx, time.Second*10)
-		defer cancel() //nolint:gocritic // every request canceled with its own timeout
 
 		resp, err := wh.DoWithContext(whCtx, wc.client, wc.wrapTransport, req, wc.TemplateData)
+		cancel()
 		if err != nil {
 			return err
 		}
