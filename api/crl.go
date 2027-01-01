@@ -27,7 +27,7 @@ func CRL(w http.ResponseWriter, r *http.Request) {
 		expires = time.Now()
 	}
 
-	w.Header().Add("Expires", expires.Format(time.RFC1123))
+	w.Header().Add("Expires", expires.UTC().Format(http.TimeFormat))
 
 	_, formatAsPEM := r.URL.Query()["pem"]
 	if formatAsPEM {
